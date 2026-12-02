@@ -69,8 +69,8 @@ nonisolated struct ExportOptions: Sendable {
 // MARK: - Settings tab
 
 struct SettingsView: View {
-    /// Where the corresponding source code is published (GPLv3 §6). Set before distributing.
-    static let sourceURL: URL? = nil
+    /// Where the corresponding source code is published (GPLv3 §6).
+    static let sourceURL: URL? = URL(string: "https://github.com/Ectalite/r8film")
 
     @AppStorage(ExportOptions.qualityKey) private var quality = ExportOptions.defaultQuality
     @AppStorage(ExportOptions.sizeKey) private var size = ExportOptions.Size.full
