@@ -1,0 +1,229 @@
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import ImageIO
+
+/// A decoded image ready for interactive previews.
+nonisolated struct PreviewBase: @unchecked Sendable {
+    /// As developed by Core Image (8-bit sRGB): shown as the original, input of LUT looks.
+    let display: CGImage
+    /// Scene-linear half-float linear Rec.2020 (RAW files without Core Image's tone boost):
+    /// input of the film stocks. Same as `display` for JPEG/HEIF sources.
+    let linear: CGImage
+    /// Long edge, in pixels, of the full-resolution image this preview stands for.
+    let fullLongEdge: CGFloat
+}
+
+/// Develops RAW files / JPEGs / HEIFs and applies a film simulation: a physically simulated
+/// film stock (spektrafilm, on the GPU) or a 3D LUT, plus optional grain and vignette.
+actor FilmProcessor {
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    private let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+    private var lutCache: [String: FilmLUT] = [:]
+
+    // MARK: Preview
+
+    /// Decodes an image file once into small bitmaps used for interactive previews.
+    /// RAW files are developed at reduced resolution, so the preview matches the export.
+    func previewBase(fileURL: URL, isRAW: Bool, maxSide: CGFloat = 1600) throws -> PreviewBase {
+        let (image, fullLongEdge) = try decode(fileURL: fileURL, isRAW: isRAW, maxSide: maxSide, sceneLinear: false)
+        let display = try bitmap(downscale(image, maxSide: maxSide))
+        var linear = display
+        if isRAW {
+            let (raw, _) = try decode(fileURL: fileURL, isRAW: true, maxSide: maxSide, sceneLinear: true)
+            linear = try linearBitmap(downscale(raw, maxSide: maxSide))
+        }
+        return PreviewBase(display: display, linear: linear, fullLongEdge: fullLongEdge)
+    }
+
+    /// Same as above for in-memory JPEG/HEIF data (e.g. the camera's display-size JPEG).
+    func previewBase(data: Data, maxSide: CGFloat = 1600) throws -> PreviewBase {
+        guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
+            throw AppError.renderFailed
+        }
+        let display = try bitmap(downscale(image, maxSide: maxSide))
+        return PreviewBase(display: display, linear: display,
+                           fullLongEdge: max(image.extent.width, image.extent.height))
+    }
+
+    /// Renders the look onto a preview base. Cheap enough to run on every slider release.
+    func preview(base: PreviewBase, settings: FilmSettings) throws -> CGImage {
+        let input = CIImage(cgImage: settings.look?.stock != nil ? base.linear : base.display)
+        let output = try apply(settings, to: input, fullLongEdge: base.fullLongEdge)
+        return try bitmap(output)
+    }
+
+    // MARK: Export
+
+    /// Full-resolution export as JPEG. RAW files go through Core Image's RAW pipeline
+    /// (scene-linear for film stocks).
+    /// Size, quality and colour space come from the Settings tab (`ExportOptions`).
+    func render(fileURL: URL, isRAW: Bool, settings: FilmSettings,
+                export: ExportOptions = .current) throws -> Data {
+        let isStock = settings.look?.stock != nil
+        var (base, fullLongEdge) = try decode(fileURL: fileURL, isRAW: isRAW, maxSide: nil, sceneLinear: isStock)
+        if let maxSide = export.size.maxLongEdge {
+            // grain and halation keep their physical size: fullLongEdge still describes the whole frame
+            base = downscale(base, maxSide: maxSide)
+        }
+        if isStock {
+            // The GPU film pipeline keeps ~6 float copies of the frame: shrink it if memory is short.
+            let pixels = base.extent.width * base.extent.height
+            let limit = CGFloat(SpektraEngine.shared.maxRenderPixels())
+            if pixels > limit {
+                let side = max(base.extent.width, base.extent.height) * (limit / pixels).squareRoot()
+                base = downscale(base, maxSide: side.rounded(.down))
+            }
+        }
+        let output = try apply(settings, to: base, fullLongEdge: fullLongEdge)
+        let options: [CIImageRepresentationOption: Any] = [
+            kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: export.quality
+        ]
+        guard let data = context.jpegRepresentation(of: output, colorSpace: export.colorSpace.cgColorSpace,
+                                                    options: options) else {
+            throw AppError.renderFailed
+        }
+        return data
+    }
+
+    // MARK: Pipeline
+
+    /// Returns the developed image and the long edge of the full-resolution frame.
+    /// `sceneLinear` turns off Core Image's RAW tone boost, leaving the tone curve to the film.
+    private func decode(fileURL: URL, isRAW: Bool, maxSide: CGFloat?, sceneLinear: Bool) throws -> (CIImage, CGFloat) {
+        if isRAW {
+            guard let raw = CIRAWFilter(imageURL: fileURL) else { throw AppError.unsupportedRAW }
+            let size = raw.nativeSize
+            let longSide = max(size.width, size.height)
+            if let maxSide, longSide > maxSide { raw.scaleFactor = Float(maxSide / longSide) }
+            if sceneLinear {
+                // No tone boost (the film makes the curve), and keep the highlights above
+                // diffuse white (~1.4 stops on an R8) instead of clipping them at 1.
+                raw.boostAmount = 0
+                raw.extendedDynamicRangeAmount = 1
+            }
+            guard let output = raw.outputImage else { throw AppError.unsupportedRAW }
+            return (output, max(longSide, max(output.extent.width, output.extent.height)))
+        }
+        guard let image = CIImage(contentsOf: fileURL, options: [.applyOrientationProperty: true]) else {
+            throw AppError.renderFailed
+        }
+        return (image, max(image.extent.width, image.extent.height))
+    }
+
+    private func apply(_ settings: FilmSettings, to input: CIImage, fullLongEdge: CGFloat) throws -> CIImage {
+        var image = input
+        switch settings.look {
+        case .stock(let stock):
+            let film = try SpektraEngine.shared.render(input, stock: stock, params: settings.spektraParams,
+                                                       fullLongEdge: fullLongEdge, context: context)
+            image = blend(from: input, to: film, intensity: settings.intensity)
+        case .some(let look):
+            image = applyLUT(try lut(for: look), to: image, intensity: settings.intensity)
+            if settings.grain > 0.001 { image = grain(image, amount: settings.grain) }
+        case nil:
+            if settings.grain > 0.001 { image = grain(image, amount: settings.grain) }
+        }
+        if settings.vignette > 0.001 { image = vignette(image, amount: settings.vignette) }
+        return image.cropped(to: input.extent)
+    }
+
+    private func blend(from image: CIImage, to graded: CIImage, intensity: Float) -> CIImage {
+        guard intensity < 0.999 else { return graded }
+        let mix = CIFilter.dissolveTransition()
+        mix.inputImage = image
+        mix.targetImage = graded
+        mix.time = intensity
+        return mix.outputImage ?? graded
+    }
+
+    private func lut(for look: FilmLook) throws -> FilmLUT {
+        if let hit = lutCache[look.id] { return hit }
+        let parsed: FilmLUT
+        switch look {
+        case .preset(let preset): parsed = preset.makeLUT()
+        case .lut(let entry): parsed = try CubeParser.parse(url: entry.url)
+        case .stock: throw AppError.renderFailed
+        }
+        if lutCache.count >= 12 { lutCache.removeAll() }
+        lutCache[look.id] = parsed
+        return parsed
+    }
+
+    /// The cube is interpreted in gamma-encoded sRGB (what film-sim LUT packs are built for);
+    /// Core Image converts from its linear working space and back.
+    private func applyLUT(_ lut: FilmLUT, to image: CIImage, intensity: Float) -> CIImage {
+        let cube = CIFilter.colorCubeWithColorSpace()
+        cube.inputImage = image
+        cube.cubeDimension = Float(lut.dimension)
+        cube.cubeData = lut.data
+        cube.colorSpace = srgb
+        guard let graded = cube.outputImage else { return image }
+        return blend(from: image, to: graded, intensity: intensity)
+    }
+
+    private func vignette(_ image: CIImage, amount: Float) -> CIImage {
+        let extent = image.extent
+        let filter = CIFilter.vignetteEffect()
+        filter.inputImage = image
+        filter.center = CGPoint(x: extent.midX, y: extent.midY)
+        filter.radius = Float(hypot(extent.width, extent.height) / 2 * 0.75)
+        filter.intensity = amount
+        filter.falloff = 0.6
+        return filter.outputImage ?? image
+    }
+
+    /// Monochrome, zero-mean noise added in gamma space so it reads evenly from shadows to highlights.
+    /// The grain size scales with the image so preview and export look alike.
+    private func grain(_ image: CIImage, amount: Float) -> CIImage {
+        let extent = image.extent
+        guard let random = CIFilter.randomGenerator().outputImage else { return image }
+        let size = max(1, max(extent.width, extent.height) / 1600) * 1.2
+        let noise = random
+            .transformed(by: CGAffineTransform(scaleX: size, y: size))
+            .cropped(to: extent)
+
+        let strength = CGFloat(amount) * 0.22
+        let matrix = CIFilter.colorMatrix()
+        matrix.inputImage = noise
+        matrix.rVector = CIVector(x: strength, y: 0, z: 0, w: 0)
+        matrix.gVector = CIVector(x: strength, y: 0, z: 0, w: 0)
+        matrix.bVector = CIVector(x: strength, y: 0, z: 0, w: 0)
+        matrix.aVector = CIVector(x: 0, y: 0, z: 0, w: 0)
+        matrix.biasVector = CIVector(x: -strength / 2, y: -strength / 2, z: -strength / 2, w: 0)
+        guard let grain = matrix.outputImage else { return image }
+
+        let add = CIFilter.additionCompositing()
+        add.inputImage = grain
+        add.backgroundImage = image.applyingFilter("CILinearToSRGBToneCurve")
+        guard let mixed = add.outputImage else { return image }
+        return mixed.applyingFilter("CISRGBToneCurveToLinear")
+    }
+
+    private func downscale(_ image: CIImage, maxSide: CGFloat) -> CIImage {
+        let scale = maxSide / max(image.extent.width, image.extent.height)
+        guard scale < 1 else { return image }
+        let filter = CIFilter.lanczosScaleTransform()
+        filter.inputImage = image
+        filter.scale = Float(scale)
+        filter.aspectRatio = 1
+        return filter.outputImage ?? image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    }
+
+    /// Half-float linear Rec.2020: keeps the scene-linear highlights above 1.
+    private func linearBitmap(_ image: CIImage) throws -> CGImage {
+        let extent = image.extent.integral
+        guard let cg = context.createCGImage(image, from: extent, format: .RGBAh,
+                                             colorSpace: SpektraEngine.colorSpace) else {
+            throw AppError.renderFailed
+        }
+        return cg
+    }
+
+    private func bitmap(_ image: CIImage) throws -> CGImage {
+        let extent = image.extent.integral
+        guard let cg = context.createCGImage(image, from: extent, format: .RGBA8, colorSpace: srgb) else {
+            throw AppError.renderFailed
+        }
+        return cg
+    }
+}

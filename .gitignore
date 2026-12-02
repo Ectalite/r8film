@@ -1,0 +1,12 @@
+.DS_Store
+xcuserdata/
+*.xcarchive/
+build/
+DerivedData/
+
+# Canon CCAPI documentation and sample code (not ours to redistribute)
+Document/
+Sample/
+
+# Local test RAW files
+TestImages/
