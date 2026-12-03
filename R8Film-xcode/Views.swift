@@ -116,6 +116,15 @@ struct ThumbnailView: View {
                 if let image { Image(uiImage: image).resizable().scaledToFill() } else { ProgressView() }
             }
             .clipped()
+            .overlay(alignment: .topTrailing) {
+                if DownloadCache.shared.contains(file) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.white, .green)
+                        .padding(3)
+                        .accessibilityLabel("Downloaded")
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if file.isRAW {
                     Text("RAW").font(.caption2.bold()).padding(3)
@@ -168,7 +177,12 @@ struct DetailView: View {
             }
 
             HStack {
-                Button("Save original") { Task { await model.saveOriginal(file) } }
+                let cached = DownloadCache.shared.contains(file)
+                Button(cached ? "Downloaded" : "Download",
+                       systemImage: cached ? "checkmark.circle" : "arrow.down.circle") {
+                    Task { await model.download(file) }
+                }
+                .disabled(cached)
                 Button("Save with look") {
                     Task { await model.saveWithLook(file, settings: settings) }
                 }

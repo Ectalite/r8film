@@ -75,6 +75,9 @@ struct SettingsView: View {
     @AppStorage(ExportOptions.qualityKey) private var quality = ExportOptions.defaultQuality
     @AppStorage(ExportOptions.sizeKey) private var size = ExportOptions.Size.full
     @AppStorage(ExportOptions.colorSpaceKey) private var colorSpace = ExportOptions.ColorSpace.sRGB
+    @State private var confirmingClear = false
+    @AppStorage(DownloadCache.clearOnCloseKey) private var clearOnClose = false
+    private var downloads: DownloadCache { .shared }
 
     var body: some View {
         NavigationStack {
@@ -103,6 +106,23 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    LabeledContent("Stored", value: downloads.items.isEmpty ? "None"
+                        : "\(downloads.items.count) images, \(ByteCountFormatter.string(fromByteCount: downloads.totalSize, countStyle: .file))")
+                    Toggle("Clear when the app closes", isOn: $clearOnClose)
+                    Button("Clear camera downloads", role: .destructive) { confirmingClear = true }
+                        .disabled(downloads.items.isEmpty)
+                } header: {
+                    Text("Camera downloads")
+                } footer: {
+                    Text("Originals downloaded from the camera stay in the app, outside your photo library, and open from Film Lab › Camera downloads. iOS may clear them when storage runs low.\n\nWith \"Clear when the app closes\" on, they are deleted once the app has been closed: swiped away, or ended by iOS after a while in the background. iOS doesn't let the app run at that moment, so the files are removed the next time R8Film starts.")
+                }
+                .confirmationDialog("Delete all camera downloads?", isPresented: $confirmingClear, titleVisibility: .visible) {
+                    Button("Delete \(downloads.items.count) images", role: .destructive) { downloads.clear() }
+                } message: {
+                    Text("They stay on the camera's card.")
+                }
+
+                Section {
                     NavigationLink("GNU General Public License v3") {
                         LicenseText(title: "GPL v3", resource: "GPL-3.0")
                     }
@@ -125,6 +145,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .onAppear { downloads.reload() }
         }
     }
 

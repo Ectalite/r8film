@@ -44,16 +44,18 @@ final class FilmLabModel {
 
     // MARK: Loading
 
-    /// Takes ownership of a file in the temp directory (it is deleted when replaced).
+    /// Opens an image file. Files in the temp directory are owned by the lab and deleted when
+    /// replaced; others (camera downloads in the cache) are left alone.
     func load(fileURL: URL, name: String? = nil, settings newSettings: FilmSettings? = nil) async {
         if let newSettings {
             settings = newSettings
             commit()
         }
-        if let old = source?.url, old != fileURL { try? FileManager.default.removeItem(at: old) }
+        if let old = source?.url, old != fileURL, Self.isTemporary(old) { try? FileManager.default.removeItem(at: old) }
         let isRAW = UTType(filenameExtension: fileURL.pathExtension)?.conforms(to: .rawImage) ?? false
         source = Source(url: fileURL, name: name ?? fileURL.lastPathComponent, isRAW: isRAW)
         base = nil
+        thumbBase = nil // else the thumbnail task would render the previous image
         preview = nil
         lookThumbnails = [:]
         statusMessage = nil
@@ -102,6 +104,11 @@ final class FilmLabModel {
         } catch {
             statusMessage = error.localizedDescription
         }
+    }
+
+    private static func isTemporary(_ url: URL) -> Bool {
+        let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+        return url.resolvingSymlinksInPath().path.hasPrefix(temp + "/")
     }
 
     private static func tempURL(stem: String, ext: String) -> URL {
@@ -171,6 +178,7 @@ struct FilmLabView: View {
     @State private var importing = false
     @State private var showOriginal = false
     @State private var pickingPhoto = false
+    @State private var browsingDownloads = false
 
     var body: some View {
         @Bindable var lab = lab
@@ -185,11 +193,15 @@ struct FilmLabView: View {
             .navigationTitle("Film Lab")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu("Open", systemImage: "photo.badge.plus") {
-                        // A PhotosPicker inside a Menu is torn down with the menu: present it instead.
-                        Button("From Photos", systemImage: "photo.on.rectangle") { pickingPhoto = true }
-                        Button("From Files", systemImage: "folder") { importing = true }
+                // the empty state has its own buttons
+                if lab.source != nil || lab.isLoading {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Menu("Open", systemImage: "photo.badge.plus") {
+                            // A PhotosPicker inside a Menu is torn down with the menu: present it instead.
+                            Button("From Photos", systemImage: "photo.on.rectangle") { pickingPhoto = true }
+                            Button("From Files", systemImage: "folder") { importing = true }
+                            Button("Camera downloads", systemImage: "arrow.down.circle") { browsingDownloads = true }
+                        }
                     }
                 }
                 if lab.source != nil {
@@ -208,6 +220,12 @@ struct FilmLabView: View {
                 Task { await lab.load(pickerItem: item) }
             }
             .photosPicker(isPresented: $pickingPhoto, selection: $pickerItem, matching: .images)
+            .sheet(isPresented: $browsingDownloads) {
+                DownloadsView { item in
+                    browsingDownloads = false
+                    Task { await lab.load(fileURL: item.url, name: item.name) }
+                }
+            }
             .task(id: lab.committed) { await lab.refresh() }
             .task(id: "\(lab.source?.url.path ?? "")|\(lab.original == nil)|\(camera.looks.count)") {
                 await lab.renderThumbnails(for: camera.looks)
@@ -219,13 +237,15 @@ struct FilmLabView: View {
         ContentUnavailableView {
             Label("Film Lab", systemImage: "camera.filters")
         } description: {
-            Text("Pick a photo from your library or a RAW file from Files, or open an image from the camera, and give it a film look.")
+            Text("Pick a photo from your library, a RAW file from Files, or an image downloaded from the camera, and give it a film look.")
         } actions: {
             PhotosPicker(selection: $pickerItem, matching: .images) {
                 Text("Choose from Photos")
             }
             .buttonStyle(.borderedProminent)
             Button("Import from Files") { importing = true }
+                .buttonStyle(.bordered)
+            Button("Open camera downloads") { browsingDownloads = true }
                 .buttonStyle(.bordered)
             if let message = lab.statusMessage {
                 Text(message).font(.footnote).foregroundStyle(.red)
@@ -293,6 +313,79 @@ struct FilmLabView: View {
             .disabled(lab.isExporting || lab.original == nil)
             .padding([.horizontal, .bottom])
         }
+    }
+}
+
+// MARK: - Camera downloads
+
+/// Originals downloaded from the camera (kept in the app's cache, not in Photos).
+struct DownloadsView: View {
+    let open: (DownloadCache.Item) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmingClear = false
+    private var cache: DownloadCache { .shared }
+    private let columns = [GridItem(.adaptive(minimum: 100), spacing: 2)]
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if cache.items.isEmpty {
+                    ContentUnavailableView("No camera downloads", systemImage: "arrow.down.circle",
+                                           description: Text("Images you download in the Camera tab are kept here, outside your photo library."))
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 2) {
+                            ForEach(cache.items) { item in
+                                Button { open(item) } label: { DownloadThumbnail(item: item) }
+                                    .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button("Delete", systemImage: "trash", role: .destructive) { cache.delete(item) }
+                                    }
+                            }
+                        }
+                        Text("\(cache.items.count) images · \(ByteCountFormatter.string(fromByteCount: cache.totalSize, countStyle: .file)). Touch and hold an image to delete it. iOS may clear these when storage runs low.")
+                            .font(.footnote).foregroundStyle(.secondary).padding()
+                    }
+                }
+            }
+            .navigationTitle("Camera downloads")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .destructiveAction) {
+                    Button("Clear", role: .destructive) { confirmingClear = true }
+                        .disabled(cache.items.isEmpty)
+                }
+            }
+            .confirmationDialog("Delete all camera downloads?", isPresented: $confirmingClear, titleVisibility: .visible) {
+                Button("Delete \(cache.items.count) images", role: .destructive) { cache.clear() }
+            } message: {
+                Text("They stay on the camera's card.")
+            }
+            .onAppear { cache.reload() }
+        }
+    }
+}
+
+private struct DownloadThumbnail: View {
+    let item: DownloadCache.Item
+    @State private var image: UIImage?
+
+    var body: some View {
+        Color.gray.opacity(0.15)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let image { Image(uiImage: image).resizable().scaledToFill() } else { ProgressView() }
+            }
+            .clipped()
+            .overlay(alignment: .bottomTrailing) {
+                if item.isRAW {
+                    Text("RAW").font(.caption2.bold()).padding(3)
+                        .background(.black.opacity(0.6)).foregroundStyle(.white)
+                }
+            }
+            .accessibilityLabel(item.name)
+            .task(id: item.url) { image = await DownloadCache.shared.thumbnail(for: item) }
     }
 }
 

@@ -107,26 +107,27 @@ final class CameraViewModel {
 
     // MARK: Saving
 
-    /// Downloads the untouched original into the temp directory, reporting progress.
+    /// The untouched original, from the download cache or else downloaded into it
+    /// (Caches, not Photos), reporting progress.
     func downloadOriginal(_ file: CameraFile) async throws -> URL {
+        if let cached = DownloadCache.shared.cachedURL(for: file) { return cached }
         guard let client else { throw AppError.badAddress }
         exportProgress = 0
         defer { exportProgress = nil }
-        return try await client.download(file) { [weak self] value in
+        let temp = try await client.download(file) { [weak self] value in
             Task { @MainActor [weak self] in
                 // Ignore late updates that arrive after the download finished.
                 if let self, let current = self.exportProgress, current < 1 { self.exportProgress = min(value, 0.99) }
             }
         }
+        return try DownloadCache.shared.store(temp, for: file)
     }
 
-    /// Downloads the untouched original and adds it to Photos.
-    func saveOriginal(_ file: CameraFile) async {
+    /// Downloads the original into the app's cache, where the Film Lab can open it.
+    func download(_ file: CameraFile) async {
         do {
-            let url = try await downloadOriginal(file)
-            defer { try? FileManager.default.removeItem(at: url) }
-            try await PhotoSaver.save(fileAt: url)
-            statusMessage = "Saved \(file.name) to Photos."
+            _ = try await downloadOriginal(file)
+            statusMessage = "Downloaded \(file.name). Open it from Film Lab › Camera downloads."
         } catch {
             statusMessage = error.localizedDescription
         }
@@ -136,7 +137,6 @@ final class CameraViewModel {
     func saveWithLook(_ file: CameraFile, settings: FilmSettings) async {
         do {
             let url = try await downloadOriginal(file)
-            defer { try? FileManager.default.removeItem(at: url) }
             exportProgress = 1
             defer { exportProgress = nil }
             let jpeg = try await processor.render(fileURL: url, isRAW: file.isRAW, settings: settings)
