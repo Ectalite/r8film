@@ -8,6 +8,15 @@ final class CameraViewModel {
         case idle, connecting, ready, failed(String)
     }
 
+    /// How to reach the camera: Canon's smartphone connection (PTP/IP, fast) or CCAPI.
+    enum Link: String, CaseIterable, Identifiable {
+        case smartphone, ccapi
+        var id: String { rawValue }
+    }
+
+    var link: Link = Link(rawValue: UserDefaults.standard.string(forKey: "cameraLink") ?? "") ?? .smartphone {
+        didSet { UserDefaults.standard.set(link.rawValue, forKey: "cameraLink") }
+    }
     var address: String = UserDefaults.standard.string(forKey: "cameraAddress") ?? ""
     var phase: Phase = .idle
     var directories: [String] = []
@@ -19,7 +28,7 @@ final class CameraViewModel {
     var statusMessage: String?
     var exportProgress: Double?
 
-    private(set) var client: CCAPIClient?
+    private(set) var client: (any CameraBackend)?
     let processor = FilmProcessor()
     @ObservationIgnored private var nextPage = 0
     @ObservationIgnored private var activeDownloads = 0
@@ -28,33 +37,46 @@ final class CameraViewModel {
     // MARK: Connection & browsing
 
     func connect() async {
-        let candidates = CCAPIClient.candidateURLs(from: address)
-        guard !candidates.isEmpty else {
-            phase = .failed(AppError.badAddress.localizedDescription)
-            return
-        }
         UserDefaults.standard.set(address, forKey: "cameraAddress")
         phase = .connecting
-        var lastError: Error = AppError.badAddress
-        for base in candidates {   // e.g. HTTPS on 443 first, then HTTP on 8080
-            let client = CCAPIClient(baseURL: base)
-            do {
-                let storages = try await client.connect()
-                var dirs: [String] = []
-                for storage in storages { dirs += try await client.list(storage) }
-                self.client = client
-                directories = dirs.sorted()
-                phase = .ready
-                if let newest = directories.last { await select(directory: newest) }
-                return
-            } catch {
-                lastError = error
-            }
+        do {
+            let (backend, dirs) = try await open()
+            client = backend
+            directories = dirs
+            phase = .ready
+            if let newest = directories.last { await select(directory: newest) }
+        } catch {
+            phase = .failed(error.localizedDescription)
         }
-        phase = .failed(lastError.localizedDescription)
+    }
+
+    private func open() async throws -> (any CameraBackend, [String]) {
+        switch link {
+        case .smartphone:
+            guard let host = PTPIPCamera.host(from: address) else { throw AppError.badAddress }
+            let camera = PTPIPCamera(host: host)
+            try await camera.open()
+            CanonBluetooth.shared.stayConnected()
+            return (camera, try await camera.directories())
+        case .ccapi:
+            let candidates = CCAPIClient.candidateURLs(from: address)
+            var lastError: Error = AppError.badAddress
+            for base in candidates {   // e.g. HTTPS on 443 first, then HTTP on 8080
+                let client = CCAPIClient(baseURL: base)
+                do {
+                    return (client, try await client.directories())
+                } catch {
+                    lastError = error
+                }
+            }
+            throw lastError
+        }
     }
 
     func disconnect() {
+        let old = client
+        Task { await old?.close() }
+        CanonBluetooth.shared.release()
         client = nil
         files = []
         directories = []
@@ -75,9 +97,9 @@ final class CameraViewModel {
         isLoadingPage = true
         defer { isLoadingPage = false }
         do {
-            let paths = try await client.list(directory, page: nextPage)
+            let page = try await client.files(in: directory, page: nextPage)
             nextPage -= 1
-            files += paths.map(CameraFile.init(path:)).filter(\.isStill).sorted { $0.name > $1.name }
+            files += page.filter(\.isStill).sorted { $0.name > $1.name }
         } catch {
             statusMessage = error.localizedDescription
         }
@@ -92,7 +114,7 @@ final class CameraViewModel {
             if Task.isCancelled { return nil }
         }
         guard let client,
-              let data = try? await client.data(for: file, kind: .thumbnail),
+              let data = try? await client.thumbnail(file),
               let image = UIImage(data: data) else { return nil }
         thumbs.setObject(image, forKey: file.id as NSString)
         return image
@@ -100,7 +122,7 @@ final class CameraViewModel {
 
     func displayJPEG(for file: CameraFile) async throws -> Data {
         guard let client else { throw AppError.badAddress }
-        return try await client.data(for: file, kind: .display)
+        return try await client.previewJPEG(file)
     }
 
     // MARK: Looks

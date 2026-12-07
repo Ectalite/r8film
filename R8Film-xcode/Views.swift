@@ -32,10 +32,26 @@ struct RootView: View {
 struct ConnectView: View {
     @Environment(CameraViewModel.self) private var model
 
+    private var bluetooth: CanonBluetooth { .shared }
+
     var body: some View {
         @Bindable var model = model
         NavigationStack {
             Form {
+                Section {
+                    Picker("Connection", selection: $model.link) {
+                        Text("Smartphone").tag(CameraViewModel.Link.smartphone)
+                        Text("CCAPI").tag(CameraViewModel.Link.ccapi)
+                    }
+                    .pickerStyle(.segmented)
+                } footer: {
+                    Text(model.link == .smartphone
+                         ? "The camera's own smartphone connection, as used by Canon's Camera Connect. Downloads are much faster."
+                         : "Canon's Camera Control API, activated on the camera with Canon's tool.")
+                }
+
+                if model.link == .smartphone { pairingSection }
+
                 Section("Camera address") {
                     TextField("e.g. 192.168.0.28", text: $model.address)
                         .keyboardType(.URL)
@@ -52,11 +68,37 @@ struct ConnectView: View {
                     Section { Text(message).foregroundStyle(.red) }
                 }
                 Section("Before connecting") {
-                    Text("1. CCAPI must be activated on the R8 (one time, from a computer).\n2. On the camera, start Camera Control API and note the address it shows (HTTPS on port 443 or HTTP on port 8080: both work, the port can be left out).\n3. Put the iPhone on the same Wi-Fi as the camera: the camera's own network (stay connected if iOS says there is no internet), or your home network if the camera joined it.")
+                    Text(model.link == .smartphone
+                         ? "1. Pair the camera over Bluetooth (once, above).\n2. On the camera, start the Wi-Fi connection to a smartphone, choose \"\(PTPIdentity.name)\", and join the same Wi-Fi network as this iPhone.\n3. Enter the camera's IP address (shown in the camera's Wi-Fi details, or in your router) and tap Connect while the camera is waiting for the smartphone."
+                         : "1. CCAPI must be activated on the R8 (one time, from a computer).\n2. On the camera, start Camera Control API and note the address it shows (HTTPS on port 443 or HTTP on port 8080: both work, the port can be left out).\n3. Put the iPhone on the same Wi-Fi as the camera: the camera's own network (stay connected if iOS says there is no internet), or your home network if the camera joined it.")
                         .font(.footnote)
                 }
             }
             .navigationTitle("R8Film")
+        }
+    }
+
+    private var pairingSection: some View {
+        Section {
+            LabeledContent("Paired camera", value: bluetooth.pairedCamera ?? "None")
+            Button(bluetooth.pairedCamera == nil ? "Pair over Bluetooth" : "Pair again") { bluetooth.pair() }
+                .disabled(bluetooth.state == .searching || bluetooth.state == .pairing)
+            switch bluetooth.state {
+            case .searching:
+                Label("Looking for the camera…", systemImage: "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(.secondary)
+            case .pairing:
+                Label("Accept the pairing on the camera…", systemImage: "camera")
+                    .foregroundStyle(.secondary)
+            case .failed(let message):
+                Text(message).foregroundStyle(.red)
+            case .idle:
+                EmptyView()
+            }
+        } header: {
+            Text("Bluetooth pairing")
+        } footer: {
+            Text("Needed once per camera: the camera only answers phones it is paired with. On the camera, open Bluetooth pairing for a smartphone, then tap the button.")
         }
     }
 }
@@ -144,6 +186,8 @@ struct DetailView: View {
     let file: CameraFile
 
     @State private var base: PreviewBase?
+    @State private var thumbBase: PreviewBase?
+    @State private var lookThumbnails: [String: CGImage] = [:]
     @State private var preview: CGImage?
     @State private var settings = FilmSettings()
     @State private var committed = FilmSettings()
@@ -167,7 +211,7 @@ struct DetailView: View {
                  : "Quick preview from the camera's display image.")
                 .font(.caption2).foregroundStyle(.secondary).padding(.horizontal)
 
-            FilmControls(settings: $settings, looks: model.looks) { committed = settings }
+            FilmControls(settings: $settings, looks: model.looks, thumbnails: lookThumbnails) { committed = settings }
 
             if let progress = model.exportProgress {
                 ProgressView(value: progress).padding(.horizontal)
@@ -203,9 +247,20 @@ struct DetailView: View {
         .task {
             do {
                 let jpeg = try await model.displayJPEG(for: file)
+                thumbBase = try await model.processor.previewBase(data: jpeg, maxSide: 180)
                 base = try await model.processor.previewBase(data: jpeg)
             } catch {
                 errorText = error.localizedDescription
+            }
+        }
+        .task(id: thumbBase == nil ? 0 : model.looks.count) {
+            // One small render per look for the film strip, as in the Film Lab.
+            guard let thumbBase else { return }
+            for look in model.looks where lookThumbnails[look.id] == nil {
+                if Task.isCancelled { return }
+                if let image = try? await model.processor.preview(base: thumbBase, settings: FilmLook.thumbnailSettings(look)) {
+                    lookThumbnails[look.id] = image
+                }
             }
         }
         .task(id: "\(base == nil)|\(committed.hashValue)") {

@@ -202,3 +202,27 @@ final class CameraTrust: NSObject, URLSessionDelegate, Sendable {
         }
     }
 }
+
+// MARK: - CameraBackend
+
+extension CCAPIClient: CameraBackend {
+    func directories() async throws -> [String] {
+        var dirs: [String] = []
+        for storage in try await connect() { dirs += try await list(storage) }
+        return dirs.sorted()
+    }
+
+    func files(in directory: String, page: Int) async throws -> [CameraFile] {
+        try await list(directory, page: page).map(CameraFile.init(path:))
+    }
+
+    func thumbnail(_ file: CameraFile) async throws -> Data {
+        try await data(for: file, kind: .thumbnail)
+    }
+
+    func previewJPEG(_ file: CameraFile) async throws -> Data {
+        try await data(for: file, kind: .display)
+    }
+
+    func close() async {}
+}

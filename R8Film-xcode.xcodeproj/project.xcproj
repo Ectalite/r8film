@@ -43,6 +43,7 @@
         "ENABLE_USER_SELECTED_FILES": "readonly",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_KEY_CFBundleDisplayName": "R8Film",
+        "INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription": "R8Film pairs with your Canon camera over Bluetooth so the camera accepts its Wi-Fi connection.",
         "INFOPLIST_KEY_NSLocalNetworkUsageDescription": "R8Film connects to your Canon camera over its Wi-Fi network to browse and download photos.",
         "INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription": "R8Film saves your photos and film-simulated images to your library.",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]": "YES",

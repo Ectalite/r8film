@@ -1,7 +1,7 @@
 import Foundation
 
-/// One file on the camera's card, identified by its CCAPI path,
-/// e.g. /ccapi/ver110/contents/sd/100CANON/IMG_0001.CR3
+/// One file on the camera's card, identified by its path: a CCAPI path such as
+/// /ccapi/ver110/contents/sd/100CANON/IMG_0001.CR3, or /DCIM/100CANON/IMG_0001.CR3 over PTP/IP.
 nonisolated struct CameraFile: Identifiable, Hashable, Sendable {
     let path: String
 
