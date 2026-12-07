@@ -1,12 +1,13 @@
 import Foundation
 
-/// Minimal client for Canon's Camera Control API (CCAPI), HTTP on port 8080.
+/// Minimal client for Canon's Camera Control API (CCAPI): HTTPS on port 443 or HTTP on
+/// port 8080, depending on how CCAPI was set up on the camera.
 actor CCAPIClient {
     enum Kind: String, Sendable {
         case thumbnail, display, embedded, info
     }
 
-    private let baseURL: URL
+    let baseURL: URL
     private let session: URLSession
     private(set) var apiRoot = "/ccapi/ver110"
 
@@ -16,20 +17,35 @@ actor CCAPIClient {
         config.httpMaximumConnectionsPerHost = 2   // cameras dislike many parallel requests
         config.timeoutIntervalForRequest = 20
         config.waitsForConnectivity = false
-        self.session = URLSession(configuration: config)
+        self.session = URLSession(configuration: config, delegate: CameraTrust(), delegateQueue: nil)
     }
 
-    /// Accepts "192.168.1.2", "192.168.1.2:8080" or "http://192.168.1.2:8080/ccapi".
-    static func baseURL(from input: String) -> URL? {
-        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.contains("://") { text = "http://" + text }
-        guard var comps = URLComponents(string: text),
-              let host = comps.host, !host.isEmpty else { return nil }
-        comps.scheme = "http"
+    /// Addresses to try for what the user typed, most likely first:
+    /// "192.168.1.2" → https :443, then http :8080; "192.168.1.2:443" → https;
+    /// "192.168.1.2:8080" → http; an explicit "http://" or "https://" is kept.
+    static func candidateURLs(from input: String) -> [URL] {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitScheme = text.contains("://")
+        guard var comps = URLComponents(string: explicitScheme ? text : "https://" + text),
+              let host = comps.host, !host.isEmpty else { return [] }
         comps.path = ""
         comps.query = nil
-        if comps.port == nil { comps.port = 8080 }
-        return comps.url
+        comps.fragment = nil
+        func make(_ scheme: String, _ port: Int) -> URL? {
+            var c = comps
+            c.scheme = scheme
+            c.port = port
+            return c.url
+        }
+        let scheme = comps.scheme?.lowercased()
+        switch (explicitScheme ? scheme : nil, comps.port) {
+        case ("https", let port): return [make("https", port ?? 443)].compactMap { $0 }
+        case ("http", let port): return [make("http", port ?? 8080)].compactMap { $0 }
+        case (_, 443?): return [make("https", 443)].compactMap { $0 }
+        case (_, 8080?): return [make("http", 8080)].compactMap { $0 }
+        case (_, let port?): return [make("https", port), make("http", port)].compactMap { $0 }
+        default: return [make("https", 443), make("http", 8080)].compactMap { $0 }
+        }
     }
 
     private func url(_ path: String, query: [String: String] = [:]) -> URL? {
@@ -111,10 +127,15 @@ final class FileDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sen
             self.continuation = continuation
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 30
-            let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+            let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)  // see CameraTrust
             self.session = session
             session.downloadTask(with: url).resume()
         }
+    }
+
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge)
+        async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        CameraTrust.evaluate(challenge)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
@@ -149,5 +170,35 @@ final class FileDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         self.continuation = nil
         session?.finishTasksAndInvalidate()
         continuation.resume(with: result)
+    }
+}
+
+/// CCAPI over HTTPS uses a certificate issued by the camera's own Canon CA, which iOS does not
+/// know, so the default check rejects it. The app accepts it, but only for cameras on the local
+/// network (private IPv4 ranges, link-local, .local names): nothing on the internet is affected.
+final class CameraTrust: NSObject, URLSessionDelegate, Sendable {
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge)
+        async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        Self.evaluate(challenge)
+    }
+
+    static func evaluate(_ challenge: URLAuthenticationChallenge) -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = space.serverTrust, isLocal(space.host) else {
+            return (.performDefaultHandling, nil)
+        }
+        return (.useCredential, URLCredential(trust: trust))
+    }
+
+    static func isLocal(_ host: String) -> Bool {
+        if host.lowercased().hasSuffix(".local") { return true }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) }) else { return false }
+        switch (parts[0], parts[1]) {
+        case (10, _), (192, 168), (169, 254): return true
+        case (172, 16...31): return true
+        default: return false
+        }
     }
 }

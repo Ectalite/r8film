@@ -8,7 +8,7 @@ final class CameraViewModel {
         case idle, connecting, ready, failed(String)
     }
 
-    var address: String = UserDefaults.standard.string(forKey: "cameraAddress") ?? "192.168.1.2:8080"
+    var address: String = UserDefaults.standard.string(forKey: "cameraAddress") ?? ""
     var phase: Phase = .idle
     var directories: [String] = []
     var selectedDirectory: String?
@@ -22,29 +22,36 @@ final class CameraViewModel {
     private(set) var client: CCAPIClient?
     let processor = FilmProcessor()
     @ObservationIgnored private var nextPage = 0
+    @ObservationIgnored private var activeDownloads = 0
     @ObservationIgnored private let thumbs = NSCache<NSString, UIImage>()
 
     // MARK: Connection & browsing
 
     func connect() async {
-        guard let base = CCAPIClient.baseURL(from: address) else {
+        let candidates = CCAPIClient.candidateURLs(from: address)
+        guard !candidates.isEmpty else {
             phase = .failed(AppError.badAddress.localizedDescription)
             return
         }
         UserDefaults.standard.set(address, forKey: "cameraAddress")
         phase = .connecting
-        let client = CCAPIClient(baseURL: base)
-        do {
-            let storages = try await client.connect()
-            var dirs: [String] = []
-            for storage in storages { dirs += try await client.list(storage) }
-            self.client = client
-            directories = dirs.sorted()
-            phase = .ready
-            if let newest = directories.last { await select(directory: newest) }
-        } catch {
-            phase = .failed(error.localizedDescription)
+        var lastError: Error = AppError.badAddress
+        for base in candidates {   // e.g. HTTPS on 443 first, then HTTP on 8080
+            let client = CCAPIClient(baseURL: base)
+            do {
+                let storages = try await client.connect()
+                var dirs: [String] = []
+                for storage in storages { dirs += try await client.list(storage) }
+                self.client = client
+                directories = dirs.sorted()
+                phase = .ready
+                if let newest = directories.last { await select(directory: newest) }
+                return
+            } catch {
+                lastError = error
+            }
         }
+        phase = .failed(lastError.localizedDescription)
     }
 
     func disconnect() {
@@ -78,6 +85,12 @@ final class CameraViewModel {
 
     func thumbnail(for file: CameraFile) async -> UIImage? {
         if let hit = thumbs.object(forKey: file.id as NSString) { return hit }
+        // The camera serves requests one after another over a slow link: thumbnails wait
+        // until a running download is done instead of eating into its bandwidth.
+        while activeDownloads > 0 {
+            try? await Task.sleep(for: .milliseconds(300))
+            if Task.isCancelled { return nil }
+        }
         guard let client,
               let data = try? await client.data(for: file, kind: .thumbnail),
               let image = UIImage(data: data) else { return nil }
@@ -113,7 +126,8 @@ final class CameraViewModel {
         if let cached = DownloadCache.shared.cachedURL(for: file) { return cached }
         guard let client else { throw AppError.badAddress }
         exportProgress = 0
-        defer { exportProgress = nil }
+        activeDownloads += 1
+        defer { exportProgress = nil; activeDownloads -= 1 }
         let temp = try await client.download(file) { [weak self] value in
             Task { @MainActor [weak self] in
                 // Ignore late updates that arrive after the download finished.

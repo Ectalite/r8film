@@ -37,7 +37,7 @@ struct ConnectView: View {
         NavigationStack {
             Form {
                 Section("Camera address") {
-                    TextField("192.168.1.2:8080", text: $model.address)
+                    TextField("e.g. 192.168.0.28", text: $model.address)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -46,13 +46,13 @@ struct ConnectView: View {
                     } label: {
                         if model.phase == .connecting { ProgressView() } else { Text("Connect") }
                     }
-                    .disabled(model.phase == .connecting)
+                    .disabled(model.phase == .connecting || model.address.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
                 if case .failed(let message) = model.phase {
                     Section { Text(message).foregroundStyle(.red) }
                 }
                 Section("Before connecting") {
-                    Text("1. CCAPI must be activated on the R8 (one time, from a computer).\n2. On the camera, start Camera Control API and note the URL it shows.\n3. Join the camera's Wi-Fi in iOS Settings (stay connected if iOS says there is no internet).")
+                    Text("1. CCAPI must be activated on the R8 (one time, from a computer).\n2. On the camera, start Camera Control API and note the address it shows (HTTPS on port 443 or HTTP on port 8080: both work, the port can be left out).\n3. Put the iPhone on the same Wi-Fi as the camera: the camera's own network (stay connected if iOS says there is no internet), or your home network if the camera joined it.")
                         .font(.footnote)
                 }
             }
