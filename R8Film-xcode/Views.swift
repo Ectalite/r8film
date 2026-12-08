@@ -52,24 +52,46 @@ struct ConnectView: View {
 
                 if model.link == .smartphone { pairingSection }
 
-                Section("Camera address") {
-                    TextField("e.g. 192.168.0.28", text: $model.address)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                if model.link == .smartphone {
+                    Section {
+                        Toggle("Camera's own Wi-Fi", isOn: $model.useCameraWifi)
+                    } footer: {
+                        Text(model.useCameraWifi
+                             ? "R8Film turns on the camera's Wi-Fi over Bluetooth and joins it, like Camera Connect. No address needed."
+                             : "Use a Wi-Fi network the camera has joined (for example your home network), and enter its address below.")
+                    }
+                }
+
+                if needsAddress {
+                    Section("Camera address") {
+                        TextField("e.g. 192.168.0.28", text: $model.address)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                }
+
+                Section {
                     Button {
                         Task { await model.connect() }
                     } label: {
                         if model.phase == .connecting { ProgressView() } else { Text("Connect") }
                     }
-                    .disabled(model.phase == .connecting || model.address.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(model.phase == .connecting
+                              || (needsAddress && model.address.trimmingCharacters(in: .whitespaces).isEmpty)
+                              || (!needsAddress && bluetooth.pairedCamera == nil))
+                    if let step = model.connectStep {
+                        Text(step).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
                 }
                 if case .failed(let message) = model.phase {
                     Section { Text(message).foregroundStyle(.red) }
                 }
                 Section("Before connecting") {
                     Text(model.link == .smartphone
-                         ? "1. Pair the camera over Bluetooth (once, above).\n2. On the camera, start the Wi-Fi connection to a smartphone, choose \"\(PTPIdentity.name)\", and join the same Wi-Fi network as this iPhone.\n3. Enter the camera's IP address (shown in the camera's Wi-Fi details, or in your router) and tap Connect while the camera is waiting for the smartphone."
+                         ? (model.useCameraWifi
+                            ? "1. Pair the camera over Bluetooth (once, above).\n2. Keep the camera on with Bluetooth enabled, then tap Connect. iOS asks once to join the camera's network."
+                            : "1. Pair the camera over Bluetooth (once, above).\n2. On the camera, start the Wi-Fi connection to a smartphone, choose \"\(PTPIdentity.name)\", and join the same Wi-Fi network as this iPhone.\n3. Enter the camera's IP address (shown in the camera's Wi-Fi details, or in your router) and tap Connect while the camera is waiting for the smartphone.")
                          : "1. CCAPI must be activated on the R8 (one time, from a computer).\n2. On the camera, start Camera Control API and note the address it shows (HTTPS on port 443 or HTTP on port 8080: both work, the port can be left out).\n3. Put the iPhone on the same Wi-Fi as the camera: the camera's own network (stay connected if iOS says there is no internet), or your home network if the camera joined it.")
                         .font(.footnote)
                 }
@@ -77,6 +99,8 @@ struct ConnectView: View {
             .navigationTitle("R8Film")
         }
     }
+
+    private var needsAddress: Bool { model.link == .ccapi || !model.useCameraWifi }
 
     private var pairingSection: some View {
         Section {

@@ -55,6 +55,9 @@ if [[ "$METHOD" == "unsigned" ]]; then
     trap 'rm -rf "$STAGE"' EXIT
     mkdir "$STAGE/Payload"
     cp -R "$ARCHIVE/Products/Applications/"*.app "$STAGE/Payload/"
+    # Ad-hoc signature carrying the entitlements, so AltStore / Sideloadly see and keep them
+    # (Hotspot Configuration, to join the camera's Wi-Fi) when they re-sign the app.
+    codesign --force --sign - --entitlements R8Film.entitlements "$STAGE/Payload/"*.app
     IPA="$OUT/R8Film-unsigned.ipa"
     rm -f "$IPA"
     (cd "$STAGE" && zip -qry - Payload) > "$IPA"

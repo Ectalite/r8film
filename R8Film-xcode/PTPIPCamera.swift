@@ -200,6 +200,13 @@ actor PTPIPCamera: CameraBackend {
     }
 
     let host: String
+    /// The GUID as sent in the handshake. On the camera's own Wi-Fi (Bluetooth handover) the R8
+    /// expects the bytes reversed compared with the home-network connection.
+    private let guid: Data
+    /// Camera-network sessions set Canon's remote mode, as CPtpCamera::OpenSessionSelf does.
+    private let remoteMode: Bool
+    /// How long to keep retrying the first TCP connection (while iOS joins the camera's Wi-Fi).
+    private let connectRetry: TimeInterval
     private var command: PTPSocket?
     private var events: PTPSocket?
     private var transactionID: UInt32 = 0
@@ -211,7 +218,12 @@ actor PTPIPCamera: CameraBackend {
     private var folderContents: [String: [UInt32]] = [:]
     private var objects: [String: (handle: UInt32, size: UInt64)] = [:]
 
-    init(host: String) { self.host = host }
+    init(host: String, guid: Data = PTPIdentity.guid, remoteMode: Bool = false, connectRetry: TimeInterval = 0) {
+        self.host = host
+        self.guid = guid
+        self.remoteMode = remoteMode
+        self.connectRetry = connectRetry
+    }
 
     /// "192.168.1.20", "192.168.1.20:15740" or "http://192.168.1.20/" → "192.168.1.20".
     nonisolated static func host(from input: String) -> String? {
@@ -223,17 +235,29 @@ actor PTPIPCamera: CameraBackend {
     // MARK: Connection
 
     func open() async throws {
-        let command = PTPSocket(host: host, port: Self.port)
-        self.command = command
+        let deadline = Date().addingTimeInterval(connectRetry)
+        var command = PTPSocket(host: host, port: Self.port)
+        while true {
+            let attempt = command
+            do {
+                try await withTimeout(12, onTimeout: { attempt.close() }) { try await attempt.open() }
+                break
+            } catch {
+                attempt.close()
+                guard Date() < deadline else { throw error }
+                try await Task.sleep(for: .seconds(1))
+                command = PTPSocket(host: host, port: Self.port)
+            }
+        }
+        let connected = command   // immutable copy for the closures below
+        self.command = connected
         do {
-            try await withTimeout(12, onTimeout: { command.close() }) { try await command.open() }
-
-            var hello = PTPIdentity.guid
+            var hello = guid
             hello.append((PTPIdentity.name + "\0").data(using: .utf16LittleEndian)!)
             LE.put(UInt32(0x0001_0000), &hello)   // protocol version 1.0
-            try await command.send(type: 1, hello)   // InitCommandRequest
+            try await connected.send(type: 1, hello)   // InitCommandRequest
             // A camera that doesn't know this GUID stays silent instead of refusing.
-            let ack = try await withTimeout(20, onTimeout: { command.close() }) { try await command.packet() }
+            let ack = try await withTimeout(20, onTimeout: { connected.close() }) { try await connected.packet() }
             if ack.type == 5 { throw PTPError.rejected(ack.body.count >= 4 ? LE.get(ack.body, 0) : 0) }
             guard ack.type == 2, ack.body.count >= 4 else { throw PTPError.malformed("init ack \(ack.type)") }
             let connectionNumber: UInt32 = LE.get(ack.body, 0)
@@ -256,13 +280,19 @@ actor PTPIPCamera: CameraBackend {
             throw error
         }
 
-        // Session setup as Canon's SDK does it. It also sets a "remote mode" (0x9114), which the
-        // R8 refuses in this mode and which isn't needed for browsing and downloading.
+        // Session setup as Canon's SDK does it. The "remote mode" (0x9114) is refused by the R8 on
+        // a home network; on its own Wi-Fi it is what Canon's app sends to complete the connection.
+        let remoteMode = remoteMode
         try await exclusive {
             let (code, _) = try await transaction(0x1002, [1])   // OpenSession
             guard code == 0x2001 || code == 0x201E else { throw PTPError.response(0x1002, code) }
             _ = try? await transaction(0x1001)   // GetDeviceInfo
             _ = try? await transaction(0x9108)   // DeviceInfoEx
+            if remoteMode {
+                for mode: UInt32 in [0x15, 0x11] {
+                    if (try? await transaction(0x9114, [mode]))?.0 == 0x2001 { break }
+                }
+            }
             if try await transaction(0x9115, [2]).0 != 0x2001 {   // SetEventMode
                 _ = try await transaction(0x9115, [1])
             }
@@ -276,14 +306,19 @@ actor PTPIPCamera: CameraBackend {
         background = []
         guard command != nil else { return }
         // Close the session properly so the camera doesn't report a lost device.
-        _ = try? await withTimeout(3, onTimeout: { [weak self] in Task { await self?.shutdown() } }) { [weak self] in
+        _ = try? await withTimeout(5, onTimeout: { [weak self] in Task { await self?.shutdown() } }) { [weak self] in
             try await self?.closeSession()
         }
         shutdown()
     }
 
+    /// Canon's own close sequence (CPtpCamera::CloseSessionSelf).
     private func closeSession() async throws {
-        _ = try await exclusive { try await transaction(0x1003) }
+        _ = try await exclusive {
+            _ = try? await transaction(0x9115, [0])             // SetEventMode off
+            _ = try? await transaction(0x9114, [0])             // SetRemoteMode off
+            return try await transaction(0x1003)                // CloseSession
+        }
     }
 
     private func shutdown() {

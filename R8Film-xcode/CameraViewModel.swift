@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import Observation
+import NetworkExtension
 
 @MainActor @Observable
 final class CameraViewModel {
@@ -18,6 +19,12 @@ final class CameraViewModel {
         didSet { UserDefaults.standard.set(link.rawValue, forKey: "cameraLink") }
     }
     var address: String = UserDefaults.standard.string(forKey: "cameraAddress") ?? ""
+    /// Smartphone link: start the camera's own Wi-Fi over Bluetooth instead of using a home network.
+    var useCameraWifi: Bool = UserDefaults.standard.object(forKey: "useCameraWifi") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(useCameraWifi, forKey: "useCameraWifi") }
+    }
+    /// While connecting: what is happening, or what the user has to do (join a network by hand).
+    var connectStep: String?
     var phase: Phase = .idle
     var directories: [String] = []
     var selectedDirectory: String?
@@ -29,6 +36,8 @@ final class CameraViewModel {
     var exportProgress: Double?
 
     private(set) var client: (any CameraBackend)?
+    /// The camera network this app joined, removed again on disconnect.
+    @ObservationIgnored private var joinedSSID: String?
     let processor = FilmProcessor()
     @ObservationIgnored private var nextPage = 0
     @ObservationIgnored private var activeDownloads = 0
@@ -39,6 +48,7 @@ final class CameraViewModel {
     func connect() async {
         UserDefaults.standard.set(address, forKey: "cameraAddress")
         phase = .connecting
+        defer { connectStep = nil }
         do {
             let (backend, dirs) = try await open()
             client = backend
@@ -47,16 +57,27 @@ final class CameraViewModel {
             if let newest = directories.last { await select(directory: newest) }
         } catch {
             phase = .failed(error.localizedDescription)
+            await endCameraWifi()
         }
     }
 
     private func open() async throws -> (any CameraBackend, [String]) {
         switch link {
+        case .smartphone where useCameraWifi:
+            connectStep = "Starting the camera's Wi-Fi over Bluetooth…"
+            let wifi = try await CanonBluetooth.shared.startWifi()
+            let joined = await join(wifi)
+            // On its own network the R8 expects the GUID bytes in the opposite order, and Canon's
+            // remote mode. The camera waits about 60 s for the phone before giving up.
+            let camera = PTPIPCamera(host: wifi.address, guid: Data(PTPIdentity.guid.reversed()),
+                                     remoteMode: true, connectRetry: joined ? 30 : 55)
+            if joined { connectStep = "Connecting to \(wifi.ssid)…" }
+            try await camera.open()
+            return (camera, try await camera.directories())
         case .smartphone:
             guard let host = PTPIPCamera.host(from: address) else { throw AppError.badAddress }
             let camera = PTPIPCamera(host: host)
             try await camera.open()
-            CanonBluetooth.shared.stayConnected()
             return (camera, try await camera.directories())
         case .ccapi:
             let candidates = CCAPIClient.candidateURLs(from: address)
@@ -73,10 +94,60 @@ final class CameraViewModel {
         }
     }
 
+    /// Joins the camera's network. Returns false when the user has to join it in Settings
+    /// (for example when the app is signed without the Hotspot Configuration entitlement).
+    private func join(_ wifi: CameraWifi) async -> Bool {
+        connectStep = "Joining \(wifi.ssid)…"
+        let configuration = NEHotspotConfiguration(ssid: wifi.ssid, passphrase: wifi.passphrase, isWEP: false)
+        configuration.joinOnce = true
+        do {
+            try await NEHotspotConfigurationManager.shared.apply(configuration)
+            joinedSSID = wifi.ssid
+            return true
+        } catch let error as NSError where error.domain == NEHotspotConfigurationErrorDomain
+                    && error.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
+            joinedSSID = wifi.ssid
+            return true
+        } catch {
+            UIPasteboard.general.string = wifi.passphrase   // ready to paste in Settings
+            connectStep = "In Settings › Wi-Fi, join \(wifi.ssid). Its password (\(wifi.passphrase)) is copied: just paste it. Then come back within a minute.\n(iOS: \(Self.hotspotReason(error)))"
+            return false
+        }
+    }
+
+    /// Why iOS refused to join the network for us. "internal" is what an app gets when it is
+    /// signed without the Hotspot Configuration entitlement.
+    private static func hotspotReason(_ error: Error) -> String {
+        let error = error as NSError
+        guard error.domain == NEHotspotConfigurationErrorDomain,
+              let code = NEHotspotConfigurationError(rawValue: error.code) else { return error.localizedDescription }
+        let name: String
+        switch code {
+        case .internal: name = "internal error, usually a missing Hotspot entitlement"
+        case .userDenied: name = "join refused"
+        case .invalidWPAPassphrase: name = "invalid password"
+        case .applicationIsNotInForeground: name = "app not in foreground"
+        case .systemConfiguration: name = "blocked by a configuration profile"
+        default: name = error.localizedDescription
+        }
+        return "code \(error.code), \(name)"
+    }
+
+    /// Stops the camera's Wi-Fi and leaves its network.
+    private func endCameraWifi() async {
+        CanonBluetooth.shared.stopWifi()
+        if let ssid = joinedSSID {
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+            joinedSSID = nil
+        }
+    }
+
     func disconnect() {
         let old = client
-        Task { await old?.close() }
-        CanonBluetooth.shared.release()
+        Task {
+            await old?.close()   // close the PTP/IP session before the camera's Wi-Fi goes away
+            await endCameraWifi()
+        }
         client = nil
         files = []
         directories = []
