@@ -34,6 +34,9 @@ final class CameraViewModel {
     var isLoadingPage = false
     var statusMessage: String?
     var exportProgress: Double?
+    /// Multi-photo download from the library's select mode: photos finished, and how many in all.
+    private(set) var batchProgress: (done: Int, total: Int)?
+    @ObservationIgnored private var batchTask: Task<Void, Never>?
 
     private(set) var client: (any CameraBackend)?
     /// The camera network this app joined, removed again on disconnect.
@@ -42,6 +45,14 @@ final class CameraViewModel {
     @ObservationIgnored private var nextPage = 0
     @ObservationIgnored private var activeDownloads = 0
     @ObservationIgnored private let thumbs = NSCache<NSString, UIImage>()
+    /// Display-size JPEGs already fetched, so swiping back to a photo doesn't ask the camera again.
+    @ObservationIgnored private let displays: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.countLimit = 30
+        return cache
+    }()
+    /// The look last used in the photo view, kept while swiping and between photos.
+    @ObservationIgnored var detailSettings = FilmSettings()
 
     // MARK: Connection & browsing
 
@@ -76,7 +87,7 @@ final class CameraViewModel {
             return (camera, try await camera.directories())
         case .smartphone:
             guard let host = PTPIPCamera.host(from: address) else { throw AppError.badAddress }
-            let camera = PTPIPCamera(host: host)
+            let camera = PTPIPCamera(host: host, guid: Data(PTPIdentity.guid.reversed()))   // the camera expects the Bluetooth GUID byte-reversed on PTP/IP
             try await camera.open()
             return (camera, try await camera.directories())
         case .ccapi:
@@ -191,9 +202,22 @@ final class CameraViewModel {
         return image
     }
 
+    /// The grid thumbnail if it was already downloaded, without asking the camera.
+    func cachedThumbnail(for file: CameraFile) -> UIImage? {
+        thumbs.object(forKey: file.id as NSString)
+    }
+
+    /// The display-size JPEG if it was already fetched, without asking the camera.
+    func cachedDisplayJPEG(for file: CameraFile) -> Data? {
+        displays.object(forKey: file.id as NSString) as Data?
+    }
+
     func displayJPEG(for file: CameraFile) async throws -> Data {
+        if let hit = displays.object(forKey: file.id as NSString) { return hit as Data }
         guard let client else { throw AppError.badAddress }
-        return try await client.previewJPEG(file)
+        let data = try await client.previewJPEG(file)
+        displays.setObject(data as NSData, forKey: file.id as NSString)
+        return data
     }
 
     // MARK: Looks
@@ -239,6 +263,33 @@ final class CameraViewModel {
             statusMessage = error.localizedDescription
         }
     }
+
+    /// Downloads several originals into the cache, one after another (the camera serves one transfer at a time).
+    func download(_ files: [CameraFile]) async {
+        guard !files.isEmpty, batchProgress == nil else { return }
+        statusMessage = nil
+        let task = Task { [weak self] in
+            guard let self else { return }
+            var saved = 0
+            for (index, file) in files.enumerated() {
+                if Task.isCancelled { break }
+                self.batchProgress = (index, files.count)
+                if (try? await self.downloadOriginal(file)) != nil { saved += 1 }
+            }
+            self.batchProgress = nil
+            // Success shows in the grid's badges; only say something when it didn't all work.
+            if saved < files.count {
+                self.statusMessage = Task.isCancelled
+                    ? "Stopped after \(saved) of \(files.count) photos."
+                    : "Downloaded \(saved) of \(files.count) photos; \(files.count - saved) failed."
+            }
+        }
+        batchTask = task
+        await task.value
+        batchTask = nil
+    }
+
+    func cancelBatch() { batchTask?.cancel() }
 
     /// Downloads the original, develops it (RAW pipeline), applies the film simulation, saves a JPEG to Photos.
     func saveWithLook(_ file: CameraFile, settings: FilmSettings) async {

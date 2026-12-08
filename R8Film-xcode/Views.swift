@@ -132,6 +132,9 @@ struct ConnectView: View {
 struct LibraryView: View {
     @Environment(CameraViewModel.self) private var model
     @State private var importing = false
+    /// Select mode: tapping photos ticks them instead of opening them.
+    @State private var selecting = false
+    @State private var selection: Set<CameraFile.ID> = []
     private let columns = [GridItem(.adaptive(minimum: 100), spacing: 2)]
 
     var body: some View {
@@ -139,34 +142,110 @@ struct LibraryView: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 2) {
                     ForEach(model.files) { file in
-                        NavigationLink(value: file) { ThumbnailView(file: file) }
+                        tile(file)
                             .task { if file == model.files.last { await model.loadMore() } }
                     }
                 }
                 if model.isLoadingPage { ProgressView().padding() }
             }
+            .safeAreaInset(edge: .bottom) {
+                if selecting || model.batchProgress != nil { selectionBar }
+            }
             .navigationDestination(for: CameraFile.self) { DetailView(file: $0) }
-            .navigationTitle(model.selectedDirectory.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Camera")
+            .navigationTitle(selecting
+                             ? (selection.isEmpty ? "Select photos" : "\(selection.count) selected")
+                             : model.selectedDirectory.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Camera")
+            .navigationBarTitleDisplayMode(selecting ? .inline : .automatic)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Menu("Folder", systemImage: "folder") {
-                        ForEach(model.directories, id: \.self) { dir in
-                            Button(URL(fileURLWithPath: dir).lastPathComponent) {
-                                Task { await model.select(directory: dir) }
-                            }
+                    if selecting {
+                        let all = selection.count == model.files.count && !model.files.isEmpty
+                        Button(all ? "Deselect all" : "Select all") {
+                            selection = all ? [] : Set(model.files.map(\.id))
                         }
-                        Divider()
-                        Button("Disconnect", role: .destructive) { model.disconnect() }
+                    } else {
+                        Menu("Folder", systemImage: "folder") {
+                            ForEach(model.directories, id: \.self) { dir in
+                                Button(URL(fileURLWithPath: dir).lastPathComponent) {
+                                    Task { await model.select(directory: dir) }
+                                }
+                            }
+                            Divider()
+                            Button("Import look…", systemImage: "square.and.arrow.down") { importing = true }
+                            Button("Disconnect", role: .destructive) { model.disconnect() }
+                        }
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Import look", systemImage: "square.and.arrow.down") { importing = true }
+                    Button(selecting ? "Done" : "Select") {
+                        selecting.toggle()
+                        selection = []
+                    }
+                    .fontWeight(selecting ? .semibold : .regular)
                 }
             }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result { model.importLooks(urls) }
             }
         }
+    }
+
+    @ViewBuilder
+    private func tile(_ file: CameraFile) -> some View {
+        if selecting {
+            let picked = selection.contains(file.id)
+            Button {
+                if picked { selection.remove(file.id) } else { selection.insert(file.id) }
+            } label: {
+                ThumbnailView(file: file)
+                    .opacity(picked ? 0.75 : 1)
+                    .overlay(alignment: .bottomLeading) {
+                        Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(.white, picked ? Color.accentColor : .black.opacity(0.3))
+                            .shadow(radius: 2)
+                            .padding(4)
+                    }
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(picked ? .isSelected : [])
+        } else {
+            NavigationLink(value: file) { ThumbnailView(file: file) }
+        }
+    }
+
+    /// Bottom bar in select mode: downloads the ticked photos, then shows the batch's progress.
+    private var selectionBar: some View {
+        VStack(spacing: 6) {
+            if let batch = model.batchProgress {
+                Text("Downloading \(batch.done + 1) of \(batch.total)…").font(.footnote)
+                ProgressView(value: (Double(batch.done) + (model.exportProgress ?? 0)) / Double(batch.total))
+                Button("Stop", role: .cancel) { model.cancelBatch() }
+            } else {
+                let picked = model.files.filter { selection.contains($0.id) }
+                let pending = picked.filter { !DownloadCache.shared.contains($0) }
+                Button {
+                    Task {
+                        await model.download(pending)
+                        selection = []
+                        selecting = false
+                    }
+                } label: {
+                    Label(pending.isEmpty && !picked.isEmpty
+                          ? "Already downloaded"
+                          : "Download \(pending.count) photo\(pending.count == 1 ? "" : "s")",
+                          systemImage: "arrow.down.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(pending.isEmpty)
+                if let message = model.statusMessage {
+                    Text(message).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding()
+        .background(.bar)
     }
 }
 
@@ -207,7 +286,11 @@ struct DetailView: View {
     @Environment(CameraViewModel.self) private var model
     @Environment(FilmLabModel.self) private var lab
     @Environment(AppRouter.self) private var router
-    let file: CameraFile
+    /// The photo shown; swiping the image moves through the library's list.
+    @State private var file: CameraFile
+    @State private var dragOffset: CGFloat = 0
+
+    init(file: CameraFile) { _file = State(initialValue: file) }
 
     @State private var base: PreviewBase?
     @State private var thumbBase: PreviewBase?
@@ -216,11 +299,15 @@ struct DetailView: View {
     @State private var settings = FilmSettings()
     @State private var committed = FilmSettings()
     @State private var errorText: String?
+    /// The preview comes from the downloaded original rather than the camera's display JPEG.
+    @State private var fromOriginal = false
+    /// The photo whose image finished loading; look previews wait for it.
+    @State private var loadedID: CameraFile.ID?
 
     var body: some View {
         VStack(spacing: 12) {
             ZStack {
-                if let image = preview ?? base?.display {
+                if let image = preview ?? base?.display ?? thumbBase?.display {
                     Image(decorative: image, scale: 1).resizable().scaledToFit()
                 } else if let errorText {
                     Text(errorText).foregroundStyle(.secondary)
@@ -229,8 +316,15 @@ struct DetailView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .offset(x: dragOffset)
+            .contentShape(Rectangle())
+            .gesture(swipe)
+            .accessibilityAction(named: "Next photo") { step(1) }
+            .accessibilityAction(named: "Previous photo") { step(-1) }
 
-            Text(file.isRAW
+            Text(fromOriginal
+                 ? "Preview from the downloaded original."
+                 : file.isRAW
                  ? "Quick preview from the camera's JPEG. The saved file is developed from the RAW — open it in Film Lab for an exact preview."
                  : "Quick preview from the camera's display image.")
                 .font(.caption2).foregroundStyle(.secondary).padding(.horizontal)
@@ -268,18 +362,26 @@ struct DetailView: View {
                     .disabled(model.exportProgress != nil)
             }
         }
-        .task {
-            do {
-                let jpeg = try await model.displayJPEG(for: file)
-                thumbBase = try await model.processor.previewBase(data: jpeg, maxSide: 180)
-                base = try await model.processor.previewBase(data: jpeg)
-            } catch {
-                errorText = error.localizedDescription
-            }
+        .onAppear {
+            settings = model.detailSettings
+            committed = settings
         }
-        .task(id: thumbBase == nil ? 0 : model.looks.count) {
-            // One small render per look for the film strip, as in the Film Lab.
-            guard let thumbBase else { return }
+        .onChange(of: committed) { model.detailSettings = committed }
+        .task(id: file.id) {
+            base = nil
+            thumbBase = nil
+            preview = nil
+            errorText = nil
+            lookThumbnails = [:]
+            fromOriginal = false
+            loadedID = nil
+            await loadImage()
+            if !Task.isCancelled { loadedID = file.id }   // now the look strip may use the processor
+        }
+        .task(id: "\(file.id)|\(thumbBase == nil)|\(loadedID == file.id)|\(model.looks.count)") {
+            // One small render per look for the film strip, as in the Film Lab — only once the
+            // photo itself is loaded, so these renders never queue ahead of it in the processor.
+            guard let thumbBase, loadedID == file.id else { return }
             for look in model.looks where lookThumbnails[look.id] == nil {
                 if Task.isCancelled { return }
                 if let image = try? await model.processor.preview(base: thumbBase, settings: FilmLook.thumbnailSettings(look)) {
@@ -287,13 +389,102 @@ struct DetailView: View {
                 }
             }
         }
-        .task(id: "\(base == nil)|\(committed.hashValue)") {
-            guard let base else { return }
+        .task(id: "\(file.id)|\(thumbBase == nil)|\(base == nil)|\(fromOriginal)|\(committed.hashValue)") {
+            // The small thumbnail stands in until the display image arrives.
+            guard let base = base ?? thumbBase else { return }
+            var look = committed
+            if self.base == nil { look.grain = 0 }   // grain on a tiny thumbnail just looks blotchy
             do {
-                preview = try await model.processor.preview(base: base, settings: committed)
+                preview = try await model.processor.preview(base: base, settings: look)
             } catch {
                 errorText = error.localizedDescription
             }
+        }
+    }
+
+    /// A preview base straight from an already decoded image, without going through the processor's queue.
+    private static func instantBase(_ image: UIImage?) -> PreviewBase? {
+        guard let cg = image?.cgImage else { return nil }
+        return PreviewBase(display: cg, linear: cg, fullLongEdge: CGFloat(max(cg.width, cg.height)))
+    }
+
+    /// Loads the photo, fastest source first: downloaded original, display image fetched before,
+    /// else the grid thumbnail while the display image comes from the camera.
+    private func loadImage() async {
+        let processor = model.processor
+        let gridThumb = model.cachedThumbnail(for: file)?.jpegData(compressionQuality: 0.95)
+        let small = { (data: Data) async -> PreviewBase? in try? await processor.previewBase(data: data, maxSide: 180) }
+
+        if let url = DownloadCache.shared.cachedURL(for: file) {
+            if file.isRAW {
+                // Developing a RAW takes seconds: show the grid thumbnail at once (no processor
+                // needed), then the RAW's own JPEG, then the developed RAW for an exact preview.
+                if thumbBase == nil { thumbBase = Self.instantBase(model.cachedThumbnail(for: file)) }
+                base = await Task.detached(priority: .userInitiated) { FilmProcessor.embeddedPreview(of: url) }.value
+                if Task.isCancelled { return }
+            }
+            if let full = try? await processor.previewBase(fileURL: url, isRAW: file.isRAW) {
+                if Task.isCancelled { return }
+                base = full
+                fromOriginal = true
+                if let gridThumb { thumbBase = await small(gridThumb) }
+                if thumbBase == nil {
+                    thumbBase = try? await processor.previewBase(fileURL: url, isRAW: file.isRAW, maxSide: 180)
+                }
+                return
+            }
+        }
+        if let jpeg = model.cachedDisplayJPEG(for: file),
+           let full = try? await processor.previewBase(data: jpeg) {
+            if Task.isCancelled { return }
+            base = full
+            thumbBase = await small(gridThumb ?? jpeg)
+            return
+        }
+        thumbBase = Self.instantBase(model.cachedThumbnail(for: file))
+        do {
+            let jpeg = try await model.displayJPEG(for: file)
+            if Task.isCancelled { return }
+            let full = try await processor.previewBase(data: jpeg)
+            if thumbBase == nil { thumbBase = await small(jpeg) }
+            base = full
+        } catch {
+            if base == nil && thumbBase == nil { errorText = error.localizedDescription }
+        }
+    }
+
+    /// Horizontal swipe on the image: left for the next (older) photo, right for the previous one.
+    private var swipe: some Gesture {
+        DragGesture(minimumDistance: 20)
+            .onChanged { value in
+                guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                dragOffset = value.translation.width
+            }
+            .onEnded { value in
+                let width = value.translation.width
+                let flick = value.predictedEndTranslation.width
+                if width < -80 || flick < -250 {
+                    step(1)
+                } else if width > 80 || flick > 250 {
+                    step(-1)
+                } else {
+                    withAnimation(.spring(duration: 0.25)) { dragOffset = 0 }
+                }
+            }
+    }
+
+    /// Moves `delta` photos along the library list, keeping the chosen look.
+    private func step(_ delta: Int) {
+        let files = model.files
+        guard let index = files.firstIndex(of: file), files.indices.contains(index + delta) else {
+            withAnimation(.spring(duration: 0.25)) { dragOffset = 0 }
+            return
+        }
+        file = files[index + delta]
+        dragOffset = delta > 0 ? 120 : -120   // the next photo slides in from the right, the previous from the left
+        withAnimation(.spring(duration: 0.3)) { dragOffset = 0 }
+        if index + delta >= files.count - 3 {
+            Task { await model.loadMore() }   // keep going past the loaded page
         }
     }
 

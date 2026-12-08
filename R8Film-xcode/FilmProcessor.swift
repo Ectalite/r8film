@@ -35,6 +35,24 @@ actor FilmProcessor {
         return PreviewBase(display: display, linear: linear, fullLongEdge: fullLongEdge)
     }
 
+    /// The JPEG a RAW file carries, ready in a fraction of a second (developing the RAW takes
+    /// seconds). Static and nonisolated so it never waits behind the actor's queue.
+    nonisolated static func embeddedPreview(of fileURL: URL, maxSide: CGFloat = 1600) -> PreviewBase? {
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: false,   // never develop the RAW here
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxSide,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let width = properties?[kCGImagePropertyPixelWidth] as? CGFloat ?? 0
+        let height = properties?[kCGImagePropertyPixelHeight] as? CGFloat ?? 0
+        return PreviewBase(display: image, linear: image,
+                           fullLongEdge: max(width, height, CGFloat(max(image.width, image.height))))
+    }
+
     /// Same as above for in-memory JPEG/HEIF data (e.g. the camera's display-size JPEG).
     func previewBase(data: Data, maxSide: CGFloat = 1600) throws -> PreviewBase {
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
