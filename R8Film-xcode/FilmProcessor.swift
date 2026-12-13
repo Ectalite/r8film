@@ -100,7 +100,41 @@ actor FilmProcessor {
                                                     options: options) else {
             throw AppError.renderFailed
         }
-        return data
+        return Self.copyingMetadata(from: fileURL, into: data)
+    }
+
+    /// Writes the original's metadata (EXIF, TIFF, GPS, XMP: camera, lens, exposure, capture date,
+    /// location) into the exported JPEG without re-encoding it. The film pipeline builds new pixels,
+    /// so Core Image keeps the source's metadata only for some looks.
+    /// Orientation becomes "up" (the pixels are already turned) and the size matches the export.
+    nonisolated static func copyingMetadata(from fileURL: URL, into jpeg: Data) -> Data {
+        guard let original = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
+              let metadata = CGImageSourceCopyMetadataAtIndex(original, 0, nil),
+              let mutable = CGImageMetadataCreateMutableCopy(metadata),
+              let exported = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              let size = CGImageSourceCopyPropertiesAtIndex(exported, 0, nil) as? [CFString: Any],
+              let width = size[kCGImagePropertyPixelWidth] as? Int,
+              let height = size[kCGImagePropertyPixelHeight] as? Int else { return jpeg }
+
+        func set(_ dictionary: CFString, _ key: CFString, _ value: Any) {
+            CGImageMetadataSetValueMatchingImageProperty(mutable, dictionary, key, value as CFTypeRef)
+        }
+        set(kCGImagePropertyTIFFDictionary, kCGImagePropertyTIFFOrientation, 1)
+        set(kCGImagePropertyExifDictionary, kCGImagePropertyExifPixelXDimension, width)
+        set(kCGImagePropertyExifDictionary, kCGImagePropertyExifPixelYDimension, height)
+        // The export carries its own colour profile.
+        CGImageMetadataRemoveTagWithPath(mutable, nil, "exif:ColorSpace" as CFString)
+
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, "public.jpeg" as CFString, 1, nil) else {
+            return jpeg
+        }
+        let options: [CFString: Any] = [kCGImageDestinationMetadata: mutable,
+                                        kCGImageDestinationMergeMetadata: true]
+        guard CGImageDestinationCopyImageSource(destination, exported, options as CFDictionary, nil) else {
+            return jpeg
+        }
+        return output as Data
     }
 
     // MARK: Pipeline
