@@ -128,8 +128,9 @@ nonisolated final class SpektraEngine: @unchecked Sendable {
     /// linear Rec.2020). `fullLongEdge` is the long edge, in pixels, of the full-resolution
     /// frame `image` stands for: it sets the film's micrometres per pixel, so grain, halation
     /// and coupler diffusion keep their physical size whatever the render size.
+    /// `cropFraction`: when `image` is a crop, its long edge as a fraction of the full frame's.
     func render(_ image: CIImage, stock: SpektraStock, params: SpektraParams,
-                fullLongEdge: CGFloat, context: CIContext) throws -> CIImage {
+                fullLongEdge: CGFloat, cropFraction: CGFloat = 1, context: CIContext) throws -> CIImage {
         lock.lock(); defer { lock.unlock() }
 
         let extent = image.extent.integral
@@ -151,8 +152,10 @@ nonisolated final class SpektraEngine: @unchecked Sendable {
         }
         let (sim, tables) = try simulation(for: stock, look: look)
 
-        let longEdge = Float(max(fullLongEdge, CGFloat(max(w, h))))
-        let previewScale = Float(max(w, h)) / longEdge
+        let fraction = min(max(cropFraction, 0.01), 1)
+        let longEdge = Float(max(fullLongEdge, CGFloat(max(w, h)) / fraction))
+        // render pixels per full-resolution pixel
+        let previewScale = Float(max(w, h)) / (longEdge * Float(fraction))
         // stable per stock, so the grain pattern of a preview matches the export
         let salt = stock.id.utf8.reduce(UInt32(2_166_136_261)) { ($0 ^ UInt32($1)) &* 16_777_619 }
         let bytes = w * h * 16

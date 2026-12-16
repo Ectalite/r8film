@@ -5,6 +5,7 @@ internal import UniformTypeIdentifiers
 struct RootView: View {
     @Environment(CameraViewModel.self) private var model
     @Environment(AppRouter.self) private var router
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         @Bindable var router = router
@@ -24,6 +25,13 @@ struct RootView: View {
                 .tag(AppTab.settings)
         }
         .task { model.reloadLooks() }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background: model.enteredBackground()
+            case .active: Task { await model.becameActive() }
+            default: break
+            }
+        }
     }
 }
 
@@ -188,6 +196,38 @@ struct LibraryView: View {
                 if case .success(let urls) = result { model.importLooks(urls) }
             }
         }
+        .safeAreaInset(edge: .bottom) { connectionBar }   // also over the photo view
+    }
+
+    /// Shown while the app reconnects after coming back from the background, or when that failed.
+    @ViewBuilder
+    private var connectionBar: some View {
+        if model.reconnecting || model.connectionLost != nil {
+            VStack(spacing: 6) {
+                if model.reconnecting {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(model.connectStep ?? "Reconnecting to the camera…")
+                    }
+                    if model.link == .smartphone && !model.useCameraWifi {
+                        Text("If the camera shows an error, press OK and start its smartphone connection again.")
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let lost = model.connectionLost {
+                    Text("Connection to the camera lost: \(lost)").foregroundStyle(.secondary)
+                    HStack {
+                        Button("Disconnect", role: .destructive) { model.disconnect() }
+                        Button("Reconnect") { Task { await model.reconnect() } }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+            .font(.footnote)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding()
+            .background(.bar)
+        }
     }
 
     @ViewBuilder
@@ -214,31 +254,41 @@ struct LibraryView: View {
         }
     }
 
-    /// Bottom bar in select mode: downloads the ticked photos, then shows the batch's progress.
+    /// Bottom bar in select mode: downloads the ticked photos into the app or saves them to Photos,
+    /// then shows the batch's progress.
     private var selectionBar: some View {
         VStack(spacing: 6) {
             if let batch = model.batchProgress {
-                Text("Downloading \(batch.done + 1) of \(batch.total)…").font(.footnote)
+                Text(batch.toPhotos
+                     ? "Saving \(batch.done + 1) of \(batch.total) to Photos…"
+                     : "Downloading \(batch.done + 1) of \(batch.total)…").font(.footnote)
                 ProgressView(value: (Double(batch.done) + (model.exportProgress ?? 0)) / Double(batch.total))
                 Button("Stop", role: .cancel) { model.cancelBatch() }
             } else {
                 let picked = model.files.filter { selection.contains($0.id) }
                 let pending = picked.filter { !DownloadCache.shared.contains($0) }
-                Button {
-                    Task {
-                        await model.download(pending)
-                        selection = []
-                        selecting = false
+                HStack {
+                    Button {
+                        finish { await model.download(pending) }
+                    } label: {
+                        Label(pending.isEmpty && !picked.isEmpty ? "Downloaded" : "Download \(pending.count)",
+                              systemImage: "arrow.down.circle")
+                            .frame(maxWidth: .infinity)
                     }
-                } label: {
-                    Label(pending.isEmpty && !picked.isEmpty
-                          ? "Already downloaded"
-                          : "Download \(pending.count) photo\(pending.count == 1 ? "" : "s")",
-                          systemImage: "arrow.down.circle")
-                        .frame(maxWidth: .infinity)
+                    .buttonStyle(.bordered)
+                    .disabled(pending.isEmpty)
+                    .accessibilityHint("Keeps the originals in the app, for the Film Lab")
+
+                    Button {
+                        finish { await model.saveToPhotos(picked) }
+                    } label: {
+                        Label("Save \(picked.count) to Photos", systemImage: "photo.badge.arrow.down")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(picked.isEmpty)
+                    .accessibilityHint("Adds the untouched originals to your photo library")
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(pending.isEmpty)
                 if let message = model.statusMessage {
                     Text(message).font(.footnote).foregroundStyle(.secondary)
                 }
@@ -246,6 +296,16 @@ struct LibraryView: View {
         }
         .padding()
         .background(.bar)
+    }
+
+    /// Runs a batch, then leaves select mode (unless something went wrong, so the message stays visible).
+    private func finish(_ work: @escaping () async -> Void) {
+        Task {
+            await work()
+            guard model.statusMessage == nil else { return }
+            selection = []
+            selecting = false
+        }
     }
 }
 
@@ -276,7 +336,9 @@ struct ThumbnailView: View {
                         .background(.black.opacity(0.6)).foregroundStyle(.white)
                 }
             }
-            .task { image = await model.thumbnail(for: file) }
+            .task(id: model.generation) {   // a new connection retries thumbnails that failed
+                if image == nil { image = await model.thumbnail(for: file) }
+            }
     }
 }
 
@@ -289,6 +351,8 @@ struct DetailView: View {
     /// The photo shown; swiping the image moves through the library's list.
     @State private var file: CameraFile
     @State private var dragOffset: CGFloat = 0
+    /// Zoomed in on the photo: drags pan it instead of moving to another photo.
+    @State private var zoomed = false
 
     init(file: CameraFile) { _file = State(initialValue: file) }
 
@@ -303,12 +367,16 @@ struct DetailView: View {
     @State private var fromOriginal = false
     /// The photo whose image finished loading; look previews wait for it.
     @State private var loadedID: CameraFile.ID?
+    @State private var rendering = false
+    @State private var retry = 0
+    @State private var cropping = false
 
     var body: some View {
         VStack(spacing: 12) {
             ZStack {
-                if let image = preview ?? base?.display ?? thumbBase?.display {
-                    Image(decorative: image, scale: 1).resizable().scaledToFit()
+                if let image = preview ?? (base?.display ?? thumbBase?.display)?.cropped(to: committed.crop) {
+                    ZoomableImage(image: image, isZoomed: $zoomed)
+                        .id(file.id)   // a new photo starts unzoomed
                 } else if let errorText {
                     Text(errorText).foregroundStyle(.secondary)
                 } else {
@@ -318,18 +386,23 @@ struct DetailView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .offset(x: dragOffset)
             .contentShape(Rectangle())
-            .gesture(swipe)
+            .gesture(swipe, including: zoomed ? .subviews : .all)
             .accessibilityAction(named: "Next photo") { step(1) }
             .accessibilityAction(named: "Previous photo") { step(-1) }
 
-            Text(fromOriginal
+            let raw = model.preferredSource(for: file)
+            Text(raw != file
+                 ? "This shot also has a RAW (\(raw.name)): Film Lab and Save with look use it."
+                 : fromOriginal
                  ? "Preview from the downloaded original."
                  : file.isRAW
                  ? "Quick preview from the camera's JPEG. The saved file is developed from the RAW — open it in Film Lab for an exact preview."
                  : "Quick preview from the camera's display image.")
                 .font(.caption2).foregroundStyle(.secondary).padding(.horizontal)
 
-            FilmControls(settings: $settings, looks: model.looks, thumbnails: lookThumbnails) { committed = settings }
+            FilmControls(settings: $settings, looks: model.looks, thumbnails: lookThumbnails) {
+                if committed != settings { committed = settings }
+            }
 
             if let progress = model.exportProgress {
                 ProgressView(value: progress).padding(.horizontal)
@@ -345,6 +418,11 @@ struct DetailView: View {
                     Task { await model.download(file) }
                 }
                 .disabled(cached)
+                .accessibilityHint("Keeps the original in the app, for the Film Lab")
+                Button("Photos", systemImage: "photo.badge.arrow.down") {
+                    Task { await model.saveOriginalToPhotos(file) }
+                }
+                .accessibilityLabel("Save original to Photos")
                 Button("Save with look") {
                     Task { await model.saveWithLook(file, settings: settings) }
                 }
@@ -358,16 +436,37 @@ struct DetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
+                Button("Crop", systemImage: "crop") { cropping = true }
+                    .disabled(base == nil && thumbBase == nil)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 Button("Film Lab", systemImage: "camera.filters") { Task { await openInLab() } }
                     .disabled(model.exportProgress != nil)
             }
         }
+        .fullScreenCover(isPresented: $cropping) {
+            if let image = base?.display ?? thumbBase?.display {
+                CropEditor(image: image, crop: settings.crop) { crop in
+                    settings.crop = crop
+                    committed = settings
+                }
+            }
+        }
         .onAppear {
             settings = model.detailSettings
+            settings.crop = nil   // the look carries over between photos, the crop doesn't
             committed = settings
         }
         .onChange(of: committed) { model.detailSettings = committed }
-        .task(id: file.id) {
+        .onChange(of: model.generation) {   // the photo failed to load while the camera was away: try again
+            if errorText != nil { retry += 1 }
+        }
+        .task(id: "\(file.id)|\(retry)") {
+            zoomed = false
+            if settings.crop != nil {   // a new photo starts uncropped
+                settings.crop = nil
+                committed = settings
+            }
             base = nil
             thumbBase = nil
             preview = nil
@@ -389,15 +488,33 @@ struct DetailView: View {
                 }
             }
         }
-        .task(id: "\(file.id)|\(thumbBase == nil)|\(base == nil)|\(fromOriginal)|\(committed.hashValue)") {
+        .task(id: previewKey) { await renderPreview() }
+    }
+
+    /// What the preview depends on: the photo, which image it is rendered from, and the look.
+    private var previewKey: String {
+        "\(file.id)|\(thumbBase == nil)|\(base == nil)|\(fromOriginal)|\(committed.hashValue)"
+    }
+
+    /// Renders the preview for the latest look. While a slider moves, one render runs at a time and the
+    /// next one uses the settings as they are by then, so the image follows the finger without a backlog.
+    private func renderPreview() async {
+        guard !rendering else { return }   // the running loop picks up the newest settings
+        rendering = true
+        defer { rendering = false }
+        var done: String?
+        while previewKey != done {
+            let key = previewKey
+            done = key
             // The small thumbnail stands in until the display image arrives.
-            guard let base = base ?? thumbBase else { return }
+            guard let source = base ?? thumbBase else { return }
             var look = committed
-            if self.base == nil { look.grain = 0 }   // grain on a tiny thumbnail just looks blotchy
+            if base == nil { look.grain = 0 }   // grain on a tiny thumbnail just looks blotchy
             do {
-                preview = try await model.processor.preview(base: base, settings: look)
+                let image = try await model.processor.preview(base: source, settings: look)
+                if previewKey == key { preview = image }
             } catch {
-                errorText = error.localizedDescription
+                if previewKey == key { errorText = error.localizedDescription }
             }
         }
     }
@@ -488,12 +605,14 @@ struct DetailView: View {
         }
     }
 
-    /// Downloads the full original (RAW included) and continues editing it in the Film Lab.
+    /// Downloads the full original and continues editing it in the Film Lab: the shot's RAW
+    /// when the camera recorded RAW+JPEG.
     private func openInLab() async {
+        let source = model.preferredSource(for: file)
         do {
-            let url = try await model.downloadOriginal(file)
+            let url = try await model.downloadOriginal(source)
             router.tab = .lab
-            await lab.load(fileURL: url, name: file.name, settings: settings)
+            await lab.load(fileURL: url, name: source.name, settings: settings)
         } catch {
             model.statusMessage = error.localizedDescription
         }

@@ -33,7 +33,7 @@ final class FilmLabModel {
     var lookThumbnails: [String: CGImage] = [:]
     /// Settings being edited (sliders move this).
     var settings = FilmSettings()
-    /// Settings the preview is rendered with (updated when a slider is released or a look is tapped).
+    /// Settings the preview is rendered with (updated as a slider moves or a look is tapped).
     private(set) var committed = FilmSettings()
     var isLoading = false
     var isExporting = false
@@ -41,6 +41,7 @@ final class FilmLabModel {
 
     let processor = FilmProcessor()
     @ObservationIgnored private var thumbBase: PreviewBase?
+    @ObservationIgnored private var rendering = false
 
     // MARK: Loading
 
@@ -49,6 +50,9 @@ final class FilmLabModel {
     func load(fileURL: URL, name: String? = nil, settings newSettings: FilmSettings? = nil) async {
         if let newSettings {
             settings = newSettings
+            commit()
+        } else if settings.crop != nil {
+            settings.crop = nil   // a crop belongs to one image; the look carries over
             commit()
         }
         if let old = source?.url, old != fileURL, Self.isTemporary(old) { try? FileManager.default.removeItem(at: old) }
@@ -119,18 +123,27 @@ final class FilmLabModel {
 
     // MARK: Rendering
 
-    func commit() { committed = settings }
+    /// Only an actual change re-renders.
+    func commit() { if committed != settings { committed = settings } }
 
+    /// Renders the preview with the latest settings. While a slider moves, changes arrive faster than
+    /// renders finish: one render runs at a time, and when it's done the next one uses whatever the
+    /// settings are by then, so the preview follows the finger without a backlog.
     func refresh() async {
-        guard let base else { return }
-        let settings = committed, current = source
-        do {
-            let image = try await processor.preview(base: base, settings: settings)
-            // drop renders overtaken by a newer image or newer settings
-            guard source == current, committed == settings else { return }
-            preview = image
-        } catch {
-            if source == current, committed == settings { statusMessage = error.localizedDescription }
+        guard !rendering else { return }   // the running loop picks up the newest settings
+        rendering = true
+        defer { rendering = false }
+        var rendered: (FilmSettings, Source?)?
+        while let base, rendered.map({ $0.0 != committed || $0.1 != source }) ?? true {
+            let settings = committed, current = source
+            rendered = (settings, current)
+            do {
+                let image = try await processor.preview(base: base, settings: settings)
+                guard source == current else { continue }   // another image was opened meanwhile
+                preview = image
+            } catch {
+                if source == current, committed == settings { statusMessage = error.localizedDescription }
+            }
         }
     }
 
@@ -158,11 +171,12 @@ final class FilmLabModel {
         isExporting = true
         defer { isExporting = false }
         do {
-            let jpeg = try await processor.render(fileURL: source.url, isRAW: source.isRAW, settings: settings)
+            let file = try await processor.render(fileURL: source.url, isRAW: source.isRAW, settings: settings)
             let stem = (source.name as NSString).deletingPathExtension
             let suffix = settings.look.map { "_" + $0.name.replacingOccurrences(of: " ", with: "") } ?? "_film"
-            try await PhotoSaver.save(jpeg: jpeg, name: "\(stem)\(suffix).jpg")
-            statusMessage = "Saved \(stem)\(suffix).jpg to Photos."
+            let name = "\(stem)\(suffix).\(file.format.fileExtension)"
+            try await PhotoSaver.save(image: file.data, name: name)
+            statusMessage = "Saved \(name) to Photos."
         } catch {
             statusMessage = error.localizedDescription
         }
@@ -179,6 +193,7 @@ struct FilmLabView: View {
     @State private var showOriginal = false
     @State private var pickingPhoto = false
     @State private var browsingDownloads = false
+    @State private var cropping = false
 
     var body: some View {
         @Bindable var lab = lab
@@ -206,6 +221,10 @@ struct FilmLabView: View {
                 }
                 if lab.source != nil {
                     ToolbarItem(placement: .topBarTrailing) {
+                        Button("Crop", systemImage: "crop") { cropping = true }
+                            .disabled(lab.original == nil)
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button("Reset", systemImage: "arrow.counterclockwise") { lab.reset() }
                         .disabled(lab.settings.isNeutral)
                     }
@@ -224,6 +243,14 @@ struct FilmLabView: View {
                 DownloadsView { item in
                     browsingDownloads = false
                     Task { await lab.load(fileURL: item.url, name: item.name) }
+                }
+            }
+            .fullScreenCover(isPresented: $cropping) {
+                if let original = lab.original {
+                    CropEditor(image: original, crop: lab.settings.crop) { crop in
+                        lab.settings.crop = crop
+                        lab.commit()
+                    }
                 }
             }
             .task(id: lab.committed) { await lab.refresh() }
@@ -258,10 +285,10 @@ struct FilmLabView: View {
         return VStack(spacing: 12) {
             ZStack(alignment: .topLeading) {
                 Color.black.opacity(0.04)
-                if let image = showOriginal ? lab.original : (lab.preview ?? lab.original) {
-                    Image(decorative: image, scale: 1)
-                        .resizable()
-                        .scaledToFit()
+                if let image = showOriginal || lab.preview == nil
+                    ? lab.original?.cropped(to: lab.committed.crop) : lab.preview {
+                    ZoomableImage(image: image, isZoomed: .constant(false))
+                        .id(lab.source?.url)   // a new image starts unzoomed
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -286,7 +313,7 @@ struct FilmLabView: View {
                     if source.isRAW { Text("RAW").font(.caption2.bold()).foregroundStyle(.secondary) }
                 }
                 Spacer()
-                Text("Hold image to compare").foregroundStyle(.secondary)
+                Text("Hold to compare · pinch to zoom").foregroundStyle(.secondary)
             }
             .font(.caption)
             .padding(.horizontal)
@@ -391,8 +418,9 @@ private struct DownloadThumbnail: View {
 
 // MARK: - Shared controls
 
-/// Look picker + strength / grain / vignette sliders. `commit` is called when a change should be rendered
-/// (look tapped, slider released), so previews aren't recomputed on every slider tick.
+/// Look picker + strength / grain / vignette sliders. `commit` is called whenever a setting actually
+/// changes (look tapped, slider moved) so the preview follows the slider; the owner renders the latest
+/// settings and skips values that were overtaken.
 struct FilmControls: View {
     @Binding var settings: FilmSettings
     let looks: [FilmLook]
@@ -434,9 +462,10 @@ struct FilmControls: View {
     private func lookButton(_ look: FilmLook?) -> some View {
         let selected = settings.look == look
         return Button {
-            let vignette = settings.vignette
+            let vignette = settings.vignette, crop = settings.crop
             settings = FilmLook.startSettings(look)
             settings.vignette = vignette
+            settings.crop = crop
             commit()
         } label: {
             VStack(spacing: 4) {
@@ -471,9 +500,11 @@ struct FilmControls: View {
                         enabled: Bool = true) -> some View {
         HStack {
             Text(title).font(.footnote).frame(width: 64, alignment: .leading)
-            Slider(value: value, in: range) { editing in
-                if !editing { commit() }
-            }
+            Slider(value: Binding(get: { value.wrappedValue }, set: { new in
+                guard new != value.wrappedValue else { return }   // no change, no render
+                value.wrappedValue = new
+                commit()
+            }), in: range)
             Text(format(value.wrappedValue))
                 .font(.footnote.monospacedDigit())
                 .foregroundStyle(.secondary)

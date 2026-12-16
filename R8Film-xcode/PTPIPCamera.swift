@@ -14,6 +14,8 @@ nonisolated protocol CameraBackend: Actor {
     /// The original file, downloaded into the temporary directory.
     func download(_ file: CameraFile, progress: @escaping @Sendable (Double) -> Void) async throws -> URL
     func close() async
+    /// Whether the camera still answers (e.g. after the app was suspended).
+    func isAlive() async -> Bool
 }
 
 // MARK: - Identity
@@ -310,6 +312,26 @@ actor PTPIPCamera: CameraBackend {
             try await self?.closeSession()
         }
         shutdown()
+    }
+
+    /// Asks the camera for its events with a short timeout. A connection that died while the app was
+    /// suspended fails here, and is shut down.
+    func isAlive() async -> Bool {
+        guard command != nil else { return false }
+        do {
+            _ = try await withTimeout(4, onTimeout: { [weak self] in Task { await self?.shutdown() } }) { [weak self] in
+                guard let self else { throw PTPError.closed }
+                return try await self.poll()
+            }
+            return command != nil
+        } catch {
+            shutdown()
+            return false
+        }
+    }
+
+    private func poll() async throws -> UInt16 {
+        try await exclusive { try await transaction(0x9116).0 }   // GetEvent
     }
 
     /// Canon's own close sequence (CPtpCamera::CloseSessionSelf).

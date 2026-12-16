@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import simd
 
@@ -185,6 +186,43 @@ nonisolated enum FilmLook: Identifiable, Hashable, Sendable {
 }
 
 /// Everything needed to render an image with a film simulation.
+/// Part of the frame to keep, as fractions of the image (origin top-left), independent of resolution.
+nonisolated struct CropRect: Hashable, Sendable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+
+    init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x; self.y = y; self.width = width; self.height = height
+    }
+
+    init(_ rect: CGRect) {
+        self.init(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
+    }
+
+    var cgRect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
+
+    /// Covers (almost) the whole frame: nothing to crop.
+    var isFull: Bool { width > 0.999 && height > 0.999 }
+
+    /// In pixels of an image of this size, top-left origin.
+    func pixels(width w: CGFloat, height h: CGFloat) -> CGRect {
+        // round origin and size separately, so a square crop stays exactly square
+        CGRect(x: (x * w).rounded(), y: (y * h).rounded(),
+               width: (width * w).rounded(), height: (height * h).rounded())
+            .intersection(CGRect(x: 0, y: 0, width: w, height: h))
+    }
+}
+
+extension CGImage {
+    /// The image cut to `crop` (no copy of the pixels).
+    nonisolated func cropped(to crop: CropRect?) -> CGImage {
+        guard let crop, !crop.isFull else { return self }
+        return cropping(to: crop.pixels(width: CGFloat(width), height: CGFloat(height))) ?? self
+    }
+}
+
 nonisolated struct FilmSettings: Hashable, Sendable {
     var look: FilmLook?
     /// Blend between the original (0) and the full look (1).
@@ -197,8 +235,10 @@ nonisolated struct FilmSettings: Hashable, Sendable {
     var exposure: Float = 0
     /// Film stocks only: halation and scatter, 0...1 (0.5 = as measured for the stock).
     var halation: Float = 0.5
+    /// Framing; nil keeps the whole image. Applied before the look, so the vignette follows the crop.
+    var crop: CropRect?
 
-    var isNeutral: Bool { look == nil && grain == 0 && vignette == 0 }
+    var isNeutral: Bool { look == nil && grain == 0 && vignette == 0 && crop == nil }
 
     /// Film stocks: the slider grain (0...1, 0.5 = the stock's own) and halation map to 0...2.
     var spektraParams: SpektraParams {

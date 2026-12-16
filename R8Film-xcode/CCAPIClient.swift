@@ -225,4 +225,6 @@ extension CCAPIClient: CameraBackend {
     }
 
     func close() async {}
+    /// Plain HTTP: nothing to keep alive.
+    func isAlive() async -> Bool { true }
 }

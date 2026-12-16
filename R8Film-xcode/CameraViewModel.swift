@@ -34,11 +34,24 @@ final class CameraViewModel {
     var isLoadingPage = false
     var statusMessage: String?
     var exportProgress: Double?
-    /// Multi-photo download from the library's select mode: photos finished, and how many in all.
-    private(set) var batchProgress: (done: Int, total: Int)?
+    /// Multi-photo work from the library's select mode: files finished, how many in all,
+    /// and whether they go to Photos or only into the download cache.
+    private(set) var batchProgress: (done: Int, total: Int, toPhotos: Bool)?
     @ObservationIgnored private var batchTask: Task<Void, Never>?
 
     private(set) var client: (any CameraBackend)?
+    /// Reconnecting after the app came back to the foreground and the camera no longer answered.
+    private(set) var reconnecting = false
+    /// Why the automatic reconnection failed; the library offers to try again.
+    private(set) var connectionLost: String?
+    /// Goes up with every new connection, so thumbnails that failed meanwhile are asked for again.
+    private(set) var generation = 0
+    /// The app is in the background: iOS gives a few seconds to keep answering the camera.
+    @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var backgroundClose: Task<Void, Never>?
+    /// The session was closed on purpose when the background time ran out.
+    @ObservationIgnored private var closedInBackground = false
+    @ObservationIgnored private var loadedPages = 0
     /// The camera network this app joined, removed again on disconnect.
     @ObservationIgnored private var joinedSSID: String?
     let processor = FilmProcessor()
@@ -72,7 +85,8 @@ final class CameraViewModel {
         }
     }
 
-    private func open() async throws -> (any CameraBackend, [String]) {
+    /// `waitForCamera`: keep trying for a while, e.g. until the smartphone connection is restarted on the camera.
+    private func open(waitForCamera: Bool = false) async throws -> (any CameraBackend, [String]) {
         switch link {
         case .smartphone where useCameraWifi:
             connectStep = "Starting the camera's Wi-Fi over Bluetooth…"
@@ -87,7 +101,8 @@ final class CameraViewModel {
             return (camera, try await camera.directories())
         case .smartphone:
             guard let host = PTPIPCamera.host(from: address) else { throw AppError.badAddress }
-            let camera = PTPIPCamera(host: host, guid: Data(PTPIdentity.guid.reversed()))   // the camera expects the Bluetooth GUID byte-reversed on PTP/IP
+            let camera = PTPIPCamera(host: host, guid: Data(PTPIdentity.guid.reversed()),   // the camera expects the Bluetooth GUID byte-reversed on PTP/IP
+                                     connectRetry: waitForCamera ? 90 : 0)
             try await camera.open()
             return (camera, try await camera.directories())
         case .ccapi:
@@ -154,6 +169,11 @@ final class CameraViewModel {
     }
 
     func disconnect() {
+        backgroundClose?.cancel()
+        endBackgroundTask()
+        reconnecting = false
+        connectionLost = nil
+        closedInBackground = false
         let old = client
         Task {
             await old?.close()   // close the PTP/IP session before the camera's Wi-Fi goes away
@@ -165,10 +185,91 @@ final class CameraViewModel {
         phase = .idle
     }
 
+    // MARK: Background & reconnection
+
+    /// The app went to the background (e.g. to look at Photos). iOS suspends it within seconds, and a
+    /// suspended app can't answer the camera's probes, so the camera would drop the link with Err 12.
+    /// Keep the session going for the time iOS allows, then close it properly.
+    func enteredBackground() {
+        guard client != nil, backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Camera connection") { [weak self] in
+            MainActor.assumeIsolated { self?.endBackgroundTask() }
+        }
+        let seconds = max(1, min(UIApplication.shared.backgroundTimeRemaining - 5, 25))
+        backgroundClose = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, let self else { return }
+            await self.closeForBackground()
+            self.endBackgroundTask()
+        }
+    }
+
+    private func closeForBackground() async {
+        guard let old = client else { return }
+        closedInBackground = true
+        await old.close()
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    /// Back in the foreground: keep the connection if the camera still answers, else reconnect.
+    func becameActive() async {
+        backgroundClose?.cancel()
+        backgroundClose = nil
+        endBackgroundTask()
+        guard phase == .ready, !reconnecting, let client else { return }
+        if !closedInBackground, await client.isAlive() { return }
+        await reconnect()
+    }
+
+    /// Opens a new session and reloads the folder that was shown, without clearing the grid
+    /// (thumbnails and downloads are cached by file path and stay valid).
+    func reconnect() async {
+        guard phase == .ready, !reconnecting else { return }
+        reconnecting = true
+        connectionLost = nil
+        statusMessage = nil
+        defer { reconnecting = false; connectStep = nil }
+        let old = client
+        client = nil
+        await old?.close()
+        await endCameraWifi()
+        closedInBackground = false
+        do {
+            let (backend, dirs) = try await open(waitForCamera: true)
+            client = backend
+            directories = dirs
+            generation += 1
+            guard let directory = selectedDirectory, dirs.contains(directory) else {
+                if let newest = dirs.last { await select(directory: newest) }
+                return
+            }
+            // the same pages as before, newest first; new pictures taken meanwhile appear on top
+            let pages = await backend.pageCount(directory: directory)
+            var listing: [CameraFile] = []
+            var page = pages
+            while page >= 1, pages - page < max(loadedPages, 1) {
+                listing += try await backend.files(in: directory, page: page).filter(\.isStill).sorted { $0.name > $1.name }
+                page -= 1
+            }
+            files = listing
+            nextPage = page
+            loadedPages = pages - page
+        } catch {
+            connectionLost = error.localizedDescription
+            await endCameraWifi()
+        }
+    }
+
     func select(directory: String) async {
         guard let client else { return }
         selectedDirectory = directory
         files = []
+        loadedPages = 0
         nextPage = await client.pageCount(directory: directory)
         await loadMore()
     }
@@ -181,6 +282,7 @@ final class CameraViewModel {
         do {
             let page = try await client.files(in: directory, page: nextPage)
             nextPage -= 1
+            loadedPages += 1
             files += page.filter(\.isStill).sorted { $0.name > $1.name }
         } catch {
             statusMessage = error.localizedDescription
@@ -266,22 +368,53 @@ final class CameraViewModel {
 
     /// Downloads several originals into the cache, one after another (the camera serves one transfer at a time).
     func download(_ files: [CameraFile]) async {
-        guard !files.isEmpty, batchProgress == nil else { return }
+        await runBatch(files.map { [$0] }, toPhotos: false)
+    }
+
+    /// Downloads the originals (or takes them from the cache) and adds them to Photos untouched.
+    /// The JPEG and RAW of one shot, both selected, become a single RAW+JPEG photo.
+    func saveToPhotos(_ files: [CameraFile]) async {
+        var shots: [[CameraFile]] = []
+        var index: [String: Int] = [:]
+        for file in files {
+            let key = Self.shotKey(file)
+            if let i = index[key] { shots[i].append(file) } else { index[key] = shots.count; shots.append([file]) }
+        }
+        await runBatch(shots, toPhotos: true)
+    }
+
+    /// Works through shots one after another; each shot is one or more files of the same photo.
+    private func runBatch(_ shots: [[CameraFile]], toPhotos: Bool) async {
+        let total = shots.reduce(0) { $0 + $1.count }
+        guard total > 0, batchProgress == nil else { return }
         statusMessage = nil
         let task = Task { [weak self] in
             guard let self else { return }
-            var saved = 0
-            for (index, file) in files.enumerated() {
+            var done = 0, failed = 0
+            for shot in shots {
                 if Task.isCancelled { break }
-                self.batchProgress = (index, files.count)
-                if (try? await self.downloadOriginal(file)) != nil { saved += 1 }
+                var urls: [URL] = []
+                for file in shot {
+                    if Task.isCancelled { break }
+                    self.batchProgress = (done, total, toPhotos)
+                    if let url = try? await self.downloadOriginal(file) { urls.append(url) } else { failed += 1 }
+                    done += 1
+                }
+                if toPhotos, !Task.isCancelled, !urls.isEmpty {
+                    do { try await PhotoSaver.save(originals: urls) } catch {
+                        failed += urls.count
+                        if case AppError.photosDenied = error { self.statusMessage = error.localizedDescription; break }
+                    }
+                }
             }
             self.batchProgress = nil
-            // Success shows in the grid's badges; only say something when it didn't all work.
-            if saved < files.count {
-                self.statusMessage = Task.isCancelled
-                    ? "Stopped after \(saved) of \(files.count) photos."
-                    : "Downloaded \(saved) of \(files.count) photos; \(files.count - saved) failed."
+            // Success shows in the grid's badges (or in Photos); only say something when it didn't all work.
+            guard self.statusMessage == nil else { return }
+            let verb = toPhotos ? "Saved" : "Downloaded"
+            if Task.isCancelled {
+                self.statusMessage = "Stopped after \(done - failed) of \(total) files."
+            } else if failed > 0 {
+                self.statusMessage = "\(verb) \(total - failed) of \(total) files; \(failed) failed."
             }
         }
         batchTask = task
@@ -289,18 +422,44 @@ final class CameraViewModel {
         batchTask = nil
     }
 
+    /// Folder and file name without extension: IMG_0001.JPG and IMG_0001.CR3 are the same shot.
+    private static func shotKey(_ file: CameraFile) -> String {
+        (file.path as NSString).deletingPathExtension.lowercased()
+    }
+
+    /// The RAW of the same shot when the camera recorded RAW+JPEG (the file itself if it is the RAW).
+    /// Film Lab and "Save with look" develop from it: more highlight and colour data than the JPEG.
+    func preferredSource(for file: CameraFile) -> CameraFile {
+        guard !file.isRAW else { return file }
+        let key = Self.shotKey(file)
+        return files.first { $0.isRAW && Self.shotKey($0) == key } ?? file
+    }
+
     func cancelBatch() { batchTask?.cancel() }
 
     /// Downloads the original, develops it (RAW pipeline), applies the film simulation, saves a JPEG to Photos.
-    func saveWithLook(_ file: CameraFile, settings: FilmSettings) async {
+    /// Adds the untouched original of one photo to Photos (downloading it first if needed).
+    func saveOriginalToPhotos(_ file: CameraFile) async {
+        do {
+            let url = try await downloadOriginal(file)
+            try await PhotoSaver.save(originals: [url])
+            statusMessage = "Saved \(file.name) to Photos."
+        } catch {
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    /// Uses the shot's RAW when there is one.
+    func saveWithLook(_ shown: CameraFile, settings: FilmSettings) async {
+        let file = preferredSource(for: shown)
         do {
             let url = try await downloadOriginal(file)
             exportProgress = 1
             defer { exportProgress = nil }
-            let jpeg = try await processor.render(fileURL: url, isRAW: file.isRAW, settings: settings)
-            let stem = url.deletingPathExtension().lastPathComponent
-            try await PhotoSaver.save(jpeg: jpeg, name: "\(stem)_film.jpg")
-            statusMessage = "Saved \(stem)_film.jpg to Photos."
+            let image = try await processor.render(fileURL: url, isRAW: file.isRAW, settings: settings)
+            let name = "\(url.deletingPathExtension().lastPathComponent)_film.\(image.format.fileExtension)"
+            try await PhotoSaver.save(image: image.data, name: name)
+            statusMessage = "Saved \(name) to Photos."
         } catch {
             statusMessage = error.localizedDescription
         }

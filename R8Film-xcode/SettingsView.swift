@@ -45,6 +45,27 @@ nonisolated struct ExportOptions: Sendable {
         }
     }
 
+    /// File type of saved images.
+    enum Format: String, CaseIterable, Identifiable, Sendable {
+        case heic, jpeg
+        var id: String { rawValue }
+
+        var label: String {
+            switch self {
+            case .heic: "HEIF (HEVC)"
+            case .jpeg: "JPEG"
+            }
+        }
+
+        var fileExtension: String {
+            switch self {
+            case .heic: "heic"
+            case .jpeg: "jpg"
+            }
+        }
+    }
+
+    static let formatKey = "export.format"
     static let qualityKey = "export.quality"
     static let sizeKey = "export.size"
     static let colorSpaceKey = "export.colorSpace"
@@ -54,6 +75,7 @@ nonisolated struct ExportOptions: Sendable {
     var quality: Double
     var size: Size
     var colorSpace: ColorSpace
+    var format: Format
 
     /// The options currently saved in Settings.
     static var current: ExportOptions {
@@ -62,7 +84,8 @@ nonisolated struct ExportOptions: Sendable {
         return ExportOptions(
             quality: min(max(quality, 0.5), 1),
             size: defaults.string(forKey: sizeKey).flatMap(Size.init) ?? .full,
-            colorSpace: defaults.string(forKey: colorSpaceKey).flatMap(ColorSpace.init) ?? .sRGB)
+            colorSpace: defaults.string(forKey: colorSpaceKey).flatMap(ColorSpace.init) ?? .sRGB,
+            format: defaults.string(forKey: formatKey).flatMap(Format.init) ?? .heic)
     }
 }
 
@@ -72,6 +95,7 @@ struct SettingsView: View {
     /// Where the corresponding source code is published (GPLv3 §6).
     static let sourceURL: URL? = URL(string: "https://github.com/Ectalite/r8film")
 
+    @AppStorage(ExportOptions.formatKey) private var format = ExportOptions.Format.heic
     @AppStorage(ExportOptions.qualityKey) private var quality = ExportOptions.defaultQuality
     @AppStorage(ExportOptions.sizeKey) private var size = ExportOptions.Size.full
     @AppStorage(ExportOptions.colorSpaceKey) private var colorSpace = ExportOptions.ColorSpace.sRGB
@@ -83,6 +107,9 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section {
+                    Picker("Format", selection: $format) {
+                        ForEach(ExportOptions.Format.allCases) { Text($0.label).tag($0) }
+                    }
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("Quality")
@@ -100,9 +127,9 @@ struct SettingsView: View {
                         ForEach(ExportOptions.ColorSpace.allCases) { Text($0.label).tag($0) }
                     }
                 } header: {
-                    Text("JPEG export")
+                    Text("Export")
                 } footer: {
-                    Text("Used when saving from the Film Lab and the camera. Grain and halation keep their size on film at any export size; Display P3 keeps more of the film's saturated colours on Apple screens.")
+                    Text("Used when saving with a look, from the Film Lab and the camera. HEIF files are about half the size of JPEGs at the same quality; choose JPEG for apps or websites that don't open HEIF. Grain and halation keep their size on film at any export size; Display P3 keeps more of the film's saturated colours on Apple screens.")
                 }
 
                 Section {
@@ -143,10 +170,27 @@ struct SettingsView: View {
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 8, leading: 4, bottom: 8, trailing: 4))
                 }
+
+                Section {
+                    Text(Self.versionText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .textSelection(.enabled)
+                        .listRowBackground(Color.clear)
+                }
             }
             .navigationTitle("Settings")
             .onAppear { downloads.reload() }
         }
+    }
+
+    /// "R8Film 1.0 (1)": the release version and build number from the app bundle.
+    static var versionText: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "R8Film \(version) (\(build))"
     }
 
     private var acknowledgements: some View {

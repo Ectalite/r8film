@@ -65,20 +65,24 @@ actor FilmProcessor {
 
     /// Renders the look onto a preview base. Cheap enough to run on every slider release.
     func preview(base: PreviewBase, settings: FilmSettings) throws -> CGImage {
-        let input = CIImage(cgImage: settings.look?.stock != nil ? base.linear : base.display)
-        let output = try apply(settings, to: input, fullLongEdge: base.fullLongEdge)
+        let whole = CIImage(cgImage: settings.look?.stock != nil ? base.linear : base.display)
+        let input = crop(whole, to: settings.crop)
+        let output = try apply(settings, to: input, fullLongEdge: base.fullLongEdge,
+                               cropFraction: Self.cropFraction(settings.crop, of: whole.extent))
         return try bitmap(output)
     }
 
     // MARK: Export
 
-    /// Full-resolution export as JPEG. RAW files go through Core Image's RAW pipeline
+    /// Full-resolution export as HEIF or JPEG (`ExportOptions.format`), with the original's metadata. RAW files go through Core Image's RAW pipeline
     /// (scene-linear for film stocks).
     /// Size, quality and colour space come from the Settings tab (`ExportOptions`).
     func render(fileURL: URL, isRAW: Bool, settings: FilmSettings,
-                export: ExportOptions = .current) throws -> Data {
+                export: ExportOptions = .current) throws -> (data: Data, format: ExportOptions.Format) {
         let isStock = settings.look?.stock != nil
         var (base, fullLongEdge) = try decode(fileURL: fileURL, isRAW: isRAW, maxSide: nil, sceneLinear: isStock)
+        let cropFraction = Self.cropFraction(settings.crop, of: base.extent)
+        base = crop(base, to: settings.crop)   // the export size applies to the cropped frame
         if let maxSide = export.size.maxLongEdge {
             // grain and halation keep their physical size: fullLongEdge still describes the whole frame
             base = downscale(base, maxSide: maxSide)
@@ -92,29 +96,35 @@ actor FilmProcessor {
                 base = downscale(base, maxSide: side.rounded(.down))
             }
         }
-        let output = try apply(settings, to: base, fullLongEdge: fullLongEdge)
+        let output = try apply(settings, to: base, fullLongEdge: fullLongEdge, cropFraction: cropFraction)
         let options: [CIImageRepresentationOption: Any] = [
             kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: export.quality
         ]
-        guard let data = context.jpegRepresentation(of: output, colorSpace: export.colorSpace.cgColorSpace,
-                                                    options: options) else {
+        let space = export.colorSpace.cgColorSpace
+        if export.format == .heic,
+           let data = context.heifRepresentation(of: output, format: .RGBA8, colorSpace: space, options: options) {
+            return (Self.copyingMetadata(from: fileURL, into: data), .heic)
+        }
+        // JPEG chosen, or no HEVC encoder on this device
+        guard let data = context.jpegRepresentation(of: output, colorSpace: space, options: options) else {
             throw AppError.renderFailed
         }
-        return Self.copyingMetadata(from: fileURL, into: data)
+        return (Self.copyingMetadata(from: fileURL, into: data), .jpeg)
     }
 
     /// Writes the original's metadata (EXIF, TIFF, GPS, XMP: camera, lens, exposure, capture date,
-    /// location) into the exported JPEG without re-encoding it. The film pipeline builds new pixels,
+    /// location) into the exported HEIF or JPEG without re-encoding it. The film pipeline builds new pixels,
     /// so Core Image keeps the source's metadata only for some looks.
     /// Orientation becomes "up" (the pixels are already turned) and the size matches the export.
-    nonisolated static func copyingMetadata(from fileURL: URL, into jpeg: Data) -> Data {
+    nonisolated static func copyingMetadata(from fileURL: URL, into image: Data) -> Data {
         guard let original = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
               let metadata = CGImageSourceCopyMetadataAtIndex(original, 0, nil),
               let mutable = CGImageMetadataCreateMutableCopy(metadata),
-              let exported = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              let exported = CGImageSourceCreateWithData(image as CFData, nil),
+              let type = CGImageSourceGetType(exported),
               let size = CGImageSourceCopyPropertiesAtIndex(exported, 0, nil) as? [CFString: Any],
               let width = size[kCGImagePropertyPixelWidth] as? Int,
-              let height = size[kCGImagePropertyPixelHeight] as? Int else { return jpeg }
+              let height = size[kCGImagePropertyPixelHeight] as? Int else { return image }
 
         func set(_ dictionary: CFString, _ key: CFString, _ value: Any) {
             CGImageMetadataSetValueMatchingImageProperty(mutable, dictionary, key, value as CFTypeRef)
@@ -126,13 +136,13 @@ actor FilmProcessor {
         CGImageMetadataRemoveTagWithPath(mutable, nil, "exif:ColorSpace" as CFString)
 
         let output = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(output, "public.jpeg" as CFString, 1, nil) else {
-            return jpeg
+        guard let destination = CGImageDestinationCreateWithData(output, type, 1, nil) else {
+            return image
         }
         let options: [CFString: Any] = [kCGImageDestinationMetadata: mutable,
                                         kCGImageDestinationMergeMetadata: true]
         guard CGImageDestinationCopyImageSource(destination, exported, options as CFDictionary, nil) else {
-            return jpeg
+            return image
         }
         return output as Data
     }
@@ -162,12 +172,14 @@ actor FilmProcessor {
         return (image, max(image.extent.width, image.extent.height))
     }
 
-    private func apply(_ settings: FilmSettings, to input: CIImage, fullLongEdge: CGFloat) throws -> CIImage {
+    private func apply(_ settings: FilmSettings, to input: CIImage, fullLongEdge: CGFloat,
+                       cropFraction: CGFloat = 1) throws -> CIImage {
         var image = input
         switch settings.look {
         case .stock(let stock):
             let film = try SpektraEngine.shared.render(input, stock: stock, params: settings.spektraParams,
-                                                       fullLongEdge: fullLongEdge, context: context)
+                                                       fullLongEdge: fullLongEdge, cropFraction: cropFraction,
+                                                       context: context)
             image = blend(from: input, to: film, intensity: settings.intensity)
         case .some(let look):
             image = applyLUT(try lut(for: look), to: image, intensity: settings.intensity)
@@ -249,6 +261,24 @@ actor FilmProcessor {
         add.backgroundImage = image.applyingFilter("CILinearToSRGBToneCurve")
         guard let mixed = add.outputImage else { return image }
         return mixed.applyingFilter("CISRGBToneCurveToLinear")
+    }
+
+    /// Long edge of the crop as a fraction of the whole frame's long edge.
+    private static func cropFraction(_ crop: CropRect?, of extent: CGRect) -> CGFloat {
+        guard let crop, !crop.isFull, extent.width > 0, extent.height > 0 else { return 1 }
+        return max(crop.width * extent.width, crop.height * extent.height) / max(extent.width, extent.height)
+    }
+
+    /// Keeps the part of the image inside `crop`, moved back to the origin. Grain and halation still
+    /// use the full frame's size (`fullLongEdge`), so they look the same on film whatever the crop.
+    private func crop(_ image: CIImage, to crop: CropRect?) -> CIImage {
+        guard let crop, !crop.isFull else { return image }
+        let extent = image.extent
+        // Core Image's origin is bottom-left
+        var rect = crop.pixels(width: extent.width, height: extent.height)
+        rect.origin.y = extent.height - rect.maxY
+        rect = rect.offsetBy(dx: extent.minX, dy: extent.minY)
+        return image.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
     }
 
     private func downscale(_ image: CIImage, maxSide: CGFloat) -> CIImage {
